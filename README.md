@@ -11,8 +11,8 @@ Read order for a new session: `CLAUDE.md` first, then `CHECKPOINTS.md` to see wh
 ## Tech stack
 
 * Backend: Python, FastAPI
-* LLM: Claude or GPT (used for intent classification, RAG answers, and structured order extraction)
-* Voice transcription: Whisper API
+* LLM: Claude via the Anthropic API (used for intent classification, RAG answers, and structured order extraction)
+* Voice transcription: OpenAI Whisper API
 * Data store: Google Sheets (via `gspread`) for version 1, with a planned migration to PostgreSQL once there is a real pilot
 * Session and cart state: Redis
 * Messaging channel: Meta WhatsApp Cloud API (free tier, test number)
@@ -23,7 +23,7 @@ Read order for a new session: `CLAUDE.md` first, then `CHECKPOINTS.md` to see wh
 ## Project structure
 
 ```
-whatsapp order agent/
+Munshi/
   app/
     main.py                 FastAPI app entry point
     webhook/                WhatsApp webhook receiver and verification
@@ -34,8 +34,10 @@ whatsapp order agent/
     models/                 Pydantic models for messages, orders, menu items
     notify/                 Restaurant side order notifications
   tests/
+  credentials/              Google service account JSON (ignored by git)
   .env.example
   requirements.txt
+  pytest.ini
   README.md
   CLAUDE.md
   PHASES.md
@@ -48,16 +50,16 @@ whatsapp order agent/
 
    ```
    python -m venv venv
-   source venv/bin/activate
+   source venv/bin/activate        (on Windows: venv\Scripts\activate)
    pip install -r requirements.txt
    ```
 
 2. Copy `.env.example` to `.env` and fill in the values:
 
    * `WHATSAPP_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_VERIFY_TOKEN`
-   * `GOOGLE_SHEETS_CREDENTIALS_PATH`, `GOOGLE_SHEET_ID`
-   * `LLM_API_KEY`
-   * `WHISPER_API_KEY`
+   * `GOOGLE_SHEETS_CREDENTIALS_PATH` (the service account JSON, kept in `credentials/`), `GOOGLE_SHEET_ID`
+   * `LLM_API_KEY` (Anthropic API key)
+   * `WHISPER_API_KEY` (OpenAI API key)
    * `REDIS_URL`
 
 3. Run the app locally.
@@ -65,6 +67,10 @@ whatsapp order agent/
    ```
    uvicorn app.main:app --reload
    ```
+
+   If Windows Application Control blocks `uvicorn.exe` inside the venv, run `python -m uvicorn app.main:app --reload` instead. It starts the same server.
+
+   Run the tests with `pytest`.
 
 4. Expose it to Meta's webhook with ngrok.
 
