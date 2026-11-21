@@ -26,20 +26,23 @@ Deviations and notes:
 
 ## Phase 1: WhatsApp webhook connection
 
-Status: in progress (code built and tested locally, live WhatsApp milestone not yet run)
+Status: complete
 
-Built on 2026-11-21:
+Date: 2026-11-21
+
+Built:
 * `app/webhook/routes.py`: `GET /webhook` answers Meta's verification handshake. `POST /webhook` checks the signature, logs each incoming message, skips status updates and reactions, ignores repeat deliveries of the same message id, answers 200 right away and sends the reply in a background task.
 * `app/webhook/parser.py`: turns Meta's payload into `IncomingMessage` (`app/models/message.py`). Nothing outside `app/webhook` sees Meta's payload shape.
 * `app/webhook/client.py`: async `httpx` call to the Graph API `/{phone_number_id}/messages` endpoint. A 401 error names the likely cause (expired temporary token).
 * `app/webhook/security.py`: `X-Hub-Signature-256` check.
 * `app/config.py`: settings read from `.env` through `pydantic-settings`.
 
-Verified so far:
+Verified:
 * `pytest` passes, 46 tests (routes, parser, signature check, Graph API client against a mocked transport).
 * Ran `python -m uvicorn app.main:app --port 8001` with test credentials and sent requests shaped like Meta's with curl. The handshake returned the challenge with HTTP 200, a wrong verify token got 403, a signed text message got 200 and logged `Incoming message id=wamid.SMOKE1 from=... type=text text='biryani kitne ki hai?'`, and an unsigned one got 403.
+* Live milestone: with the server on port 8000 and ngrok forwarding a static domain to it, Meta verified the webhook (`GET /webhook` 200 at 19:56). A WhatsApp message sent from the developer's phone to the test number was logged by the backend, and the echo reply arrived back on the phone. ngrok's request history showed every `POST /webhook` from Meta answered with 200 (signatures valid), including the incoming message at 20:17:49 and the three status updates (sent, delivered, read) for the reply right after it.
 
-Still to do for the milestone: add `WHATSAPP_APP_SECRET` to `.env`, run ngrok, register `https://<ngrok-url>/webhook` in Meta and subscribe to `messages`, then message the test number from a phone and confirm the logged event and the reply.
+How to run it again: start the server (`python -m uvicorn app.main:app --reload`), then `ngrok http --url=<static-domain> 8000` in a second terminal, then message the test number.
 
 Deviations and notes:
 * Added a webhook signature check (not in `PHASES.md`). It needs the new `WHATSAPP_APP_SECRET` setting, and incoming events are rejected while it is empty. Reason: without it, anyone who finds the ngrok or hosting URL can post fake messages that the bot answers, and later fake orders that change stock.
@@ -47,6 +50,11 @@ Deviations and notes:
 * Repeat delivery protection keeps recent message ids in process memory, so it resets on restart and only works with one worker. Move it to Redis in Phase 6.
 * Added `pydantic-settings` to `requirements.txt` for reading `.env`.
 * Graph API version defaults to `v27.0`, the version Meta's API Setup page showed on 2026-11-21. It can be changed with `WHATSAPP_API_VERSION`.
+* `WHATSAPP_TOKEN` is now a permanent System User token (expiry "never", permissions `whatsapp_business_messaging` and `whatsapp_business_management`), made in Business Settings, System users. The temporary token from the API Setup page expired after about an hour, so it is not usable even for a day of development.
+* Setup problems hit along the way, worth checking first if messages stop arriving:
+  * ngrok was first started on port 80 instead of 8000, so Meta's verification got a 502 from ngrok. ngrok must forward to the port uvicorn runs on.
+  * The Messaging account (WhatsApp Business Account) that owns the test number was subscribed to a different Meta app, not Munshi Dev, so Meta never sent message events to our webhook even though verification passed. Fixed by calling `POST /{messaging_account_id}/subscribed_apps` with the Munshi Dev token. `GET` on the same path lists the subscribed apps. The other app is still subscribed too.
+  * The server reads `.env` only at startup, and `--reload` does not watch `.env`, so restart the server after changing it.
 
 ## Phase 2: Google Sheets connector
 
