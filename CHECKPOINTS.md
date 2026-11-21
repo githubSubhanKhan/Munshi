@@ -26,7 +26,27 @@ Deviations and notes:
 
 ## Phase 1: WhatsApp webhook connection
 
-Status: not started
+Status: in progress (code built and tested locally, live WhatsApp milestone not yet run)
+
+Built on 2026-11-21:
+* `app/webhook/routes.py`: `GET /webhook` answers Meta's verification handshake. `POST /webhook` checks the signature, logs each incoming message, skips status updates and reactions, ignores repeat deliveries of the same message id, answers 200 right away and sends the reply in a background task.
+* `app/webhook/parser.py`: turns Meta's payload into `IncomingMessage` (`app/models/message.py`). Nothing outside `app/webhook` sees Meta's payload shape.
+* `app/webhook/client.py`: async `httpx` call to the Graph API `/{phone_number_id}/messages` endpoint. A 401 error names the likely cause (expired temporary token).
+* `app/webhook/security.py`: `X-Hub-Signature-256` check.
+* `app/config.py`: settings read from `.env` through `pydantic-settings`.
+
+Verified so far:
+* `pytest` passes, 46 tests (routes, parser, signature check, Graph API client against a mocked transport).
+* Ran `python -m uvicorn app.main:app --port 8001` with test credentials and sent requests shaped like Meta's with curl. The handshake returned the challenge with HTTP 200, a wrong verify token got 403, a signed text message got 200 and logged `Incoming message id=wamid.SMOKE1 from=... type=text text='biryani kitne ki hai?'`, and an unsigned one got 403.
+
+Still to do for the milestone: add `WHATSAPP_APP_SECRET` to `.env`, run ngrok, register `https://<ngrok-url>/webhook` in Meta and subscribe to `messages`, then message the test number from a phone and confirm the logged event and the reply.
+
+Deviations and notes:
+* Added a webhook signature check (not in `PHASES.md`). It needs the new `WHATSAPP_APP_SECRET` setting, and incoming events are rejected while it is empty. Reason: without it, anyone who finds the ngrok or hosting URL can post fake messages that the bot answers, and later fake orders that change stock.
+* The placeholder reply echoes the received text (truncated to 200 characters) instead of being fully static, so a live test also shows the message was read correctly. Intent routing replaces it from Phase 3.
+* Repeat delivery protection keeps recent message ids in process memory, so it resets on restart and only works with one worker. Move it to Redis in Phase 6.
+* Added `pydantic-settings` to `requirements.txt` for reading `.env`.
+* Graph API version defaults to `v27.0`, the version Meta's API Setup page showed on 2026-11-21. It can be changed with `WHATSAPP_API_VERSION`.
 
 ## Phase 2: Google Sheets connector
 

@@ -1,0 +1,195 @@
+import hashlib
+import hmac
+import json
+import logging
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.config import Settings, get_settings
+from app.main import app
+from app.webhook.client import WhatsAppSendError
+from app.webhook.routes import RecentMessageIds, get_recent_message_ids, get_whatsapp_client
+from tests.payloads import SENDER, media_message, messages_payload, reaction_message, status_payload, text_message
+
+APP_SECRET = "test-app-secret"
+VERIFY_TOKEN = "test-verify-token"
+
+
+class FakeWhatsAppClient:
+    def __init__(self, fail: bool = False) -> None:
+        self.sent: list[tuple[str, str]] = []
+        self.fail = fail
+
+    async def send_text(self, to: str, body: str) -> str:
+        if self.fail:
+            raise WhatsAppSendError("simulated failure")
+        self.sent.append((to, body))
+        return f"wamid.REPLY{len(self.sent)}"
+
+
+def make_settings(**overrides) -> Settings:
+    values = {
+        "whatsapp_token": "test-token",
+        "whatsapp_phone_number_id": "123",
+        "whatsapp_verify_token": VERIFY_TOKEN,
+        "whatsapp_app_secret": APP_SECRET,
+    }
+    values.update(overrides)
+    return Settings(_env_file=None, **values)
+
+
+@pytest.fixture
+def whatsapp():
+    return FakeWhatsAppClient()
+
+
+@pytest.fixture
+def settings():
+    return make_settings()
+
+
+@pytest.fixture
+def client(whatsapp, settings):
+    recent_ids = RecentMessageIds()
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_whatsapp_client] = lambda: whatsapp
+    app.dependency_overrides[get_recent_message_ids] = lambda: recent_ids
+    yield TestClient(app)
+    app.dependency_overrides.clear()
+
+
+def post_signed(client: TestClient, payload, secret: str = APP_SECRET):
+    body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+    signature = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    return client.post(
+        "/webhook",
+        content=body,
+        headers={"X-Hub-Signature-256": signature, "Content-Type": "application/json"},
+    )
+
+
+# Verification handshake (GET)
+
+
+def test_verify_echoes_challenge_for_correct_token(client):
+    response = client.get(
+        "/webhook", params={"hub.mode": "subscribe", "hub.verify_token": VERIFY_TOKEN, "hub.challenge": "1158201444"}
+    )
+    assert response.status_code == 200
+    assert response.text == "1158201444"
+    assert response.headers["content-type"].startswith("text/plain")
+
+
+def test_verify_rejects_wrong_token(client):
+    response = client.get(
+        "/webhook", params={"hub.mode": "subscribe", "hub.verify_token": "wrong", "hub.challenge": "1158201444"}
+    )
+    assert response.status_code == 403
+
+
+def test_verify_rejects_wrong_mode(client):
+    response = client.get(
+        "/webhook", params={"hub.mode": "unsubscribe", "hub.verify_token": VERIFY_TOKEN, "hub.challenge": "1"}
+    )
+    assert response.status_code == 403
+
+
+def test_verify_rejects_missing_params(client):
+    assert client.get("/webhook").status_code == 403
+
+
+def test_verify_rejects_everything_when_verify_token_not_configured(client, settings):
+    settings.whatsapp_verify_token = ""
+    response = client.get("/webhook", params={"hub.mode": "subscribe", "hub.verify_token": "", "hub.challenge": "1"})
+    assert response.status_code == 403
+
+
+# Incoming events (POST)
+
+
+def test_text_message_gets_a_reply_that_echoes_it(client, whatsapp):
+    response = post_signed(client, messages_payload(text_message("Assalam o Alaikum")))
+    assert response.status_code == 200
+    assert len(whatsapp.sent) == 1
+    to, body = whatsapp.sent[0]
+    assert to == SENDER
+    assert "Assalam o Alaikum" in body
+
+
+def test_incoming_message_is_logged(client, caplog):
+    with caplog.at_level(logging.INFO, logger="app.webhook.routes"):
+        post_signed(client, messages_payload(text_message("menu please", message_id="wamid.LOG1")))
+    assert "wamid.LOG1" in caplog.text
+    assert "menu please" in caplog.text
+
+
+def test_non_text_message_gets_the_generic_reply(client, whatsapp):
+    response = post_signed(client, messages_payload(media_message("audio")))
+    assert response.status_code == 200
+    assert len(whatsapp.sent) == 1
+    assert "received" not in whatsapp.sent[0][1]
+
+
+def test_status_update_gets_no_reply(client, whatsapp):
+    for status in ("sent", "delivered", "read"):
+        assert post_signed(client, status_payload(status)).status_code == 200
+    assert whatsapp.sent == []
+
+
+def test_reaction_gets_no_reply(client, whatsapp):
+    assert post_signed(client, messages_payload(reaction_message())).status_code == 200
+    assert whatsapp.sent == []
+
+
+def test_repeat_delivery_of_same_message_is_answered_once(client, whatsapp):
+    payload = messages_payload(text_message(message_id="wamid.SAME"))
+    assert post_signed(client, payload).status_code == 200
+    assert post_signed(client, payload).status_code == 200
+    assert len(whatsapp.sent) == 1
+
+
+def test_several_messages_in_one_event_each_get_a_reply(client, whatsapp):
+    payload = messages_payload(text_message("one", message_id="wamid.A"), text_message("two", message_id="wamid.B"))
+    post_signed(client, payload)
+    assert len(whatsapp.sent) == 2
+    assert "one" in whatsapp.sent[0][1] and "two" in whatsapp.sent[1][1]
+
+
+def test_failed_send_is_logged_and_still_acknowledged(client, caplog):
+    app.dependency_overrides[get_whatsapp_client] = lambda: FakeWhatsAppClient(fail=True)
+    with caplog.at_level(logging.ERROR, logger="app.webhook.routes"):
+        response = post_signed(client, messages_payload(text_message(message_id="wamid.FAIL")))
+    assert response.status_code == 200
+    assert "simulated failure" in caplog.text
+
+
+# Signature and body checks
+
+
+def test_wrong_signature_is_rejected(client, whatsapp):
+    response = post_signed(client, messages_payload(text_message()), secret="not-the-app-secret")
+    assert response.status_code == 403
+    assert whatsapp.sent == []
+
+
+def test_missing_signature_is_rejected(client, whatsapp):
+    response = client.post("/webhook", json=messages_payload(text_message()))
+    assert response.status_code == 403
+    assert whatsapp.sent == []
+
+
+def test_everything_is_rejected_when_app_secret_not_configured(client, settings, whatsapp):
+    settings.whatsapp_app_secret = ""
+    response = post_signed(client, messages_payload(text_message()), secret="")
+    assert response.status_code == 403
+    assert whatsapp.sent == []
+
+
+def test_signed_body_that_is_not_json_is_rejected(client):
+    assert post_signed(client, b"not json").status_code == 400
+
+
+def test_signed_json_of_unexpected_shape_is_acknowledged_without_reply(client, whatsapp):
+    assert post_signed(client, {"unexpected": True}).status_code == 200
+    assert whatsapp.sent == []

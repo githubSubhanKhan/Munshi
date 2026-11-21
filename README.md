@@ -56,7 +56,7 @@ Munshi/
 
 2. Copy `.env.example` to `.env` and fill in the values:
 
-   * `WHATSAPP_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_VERIFY_TOKEN`
+   * `WHATSAPP_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_VERIFY_TOKEN`, `WHATSAPP_APP_SECRET`
    * `GOOGLE_SHEETS_CREDENTIALS_PATH` (the service account JSON, kept in `credentials/`), `GOOGLE_SHEET_ID`
    * `LLM_API_KEY` (Anthropic API key)
    * `WHISPER_API_KEY` (OpenAI API key)
@@ -78,7 +78,7 @@ Munshi/
    ngrok http 8000
    ```
 
-5. Point the WhatsApp Cloud API webhook at the ngrok URL and verify it with `WHATSAPP_VERIFY_TOKEN`.
+5. Point the WhatsApp Cloud API webhook at `https://<ngrok-url>/webhook`, verify it with `WHATSAPP_VERIFY_TOKEN`, and subscribe to the `messages` webhook field.
 
 ## Current status
 
