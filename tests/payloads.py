@@ -1,6 +1,8 @@
 """Sample webhook bodies in the shape Meta's WhatsApp Cloud API sends them."""
 
 SENDER = "923001234567"
+# The business number the bot is configured for (WHATSAPP_PHONE_NUMBER_ID in the test settings).
+PHONE_NUMBER_ID = "PHONE_ID"
 
 
 def text_message(body: str = "hello", message_id: str = "wamid.TEST1", sender: str = SENDER) -> dict:
@@ -27,7 +29,7 @@ def reaction_message(message_id: str = "wamid.REACT1", sender: str = SENDER) -> 
     }
 
 
-def _envelope(value: dict) -> dict:
+def _envelope(value: dict, phone_number_id: str = PHONE_NUMBER_ID) -> dict:
     return {
         "object": "whatsapp_business_account",
         "entry": [
@@ -38,7 +40,7 @@ def _envelope(value: dict) -> dict:
                         "field": "messages",
                         "value": {
                             "messaging_product": "whatsapp",
-                            "metadata": {"display_phone_number": "15550000000", "phone_number_id": "PHONE_ID"},
+                            "metadata": {"display_phone_number": "15550000000", "phone_number_id": phone_number_id},
                             **value,
                         },
                     }
@@ -48,13 +50,14 @@ def _envelope(value: dict) -> dict:
     }
 
 
-def messages_payload(*messages: dict, name: str = "Ali") -> dict:
+def messages_payload(*messages: dict, name: str = "Ali", phone_number_id: str = PHONE_NUMBER_ID) -> dict:
     senders = {m["from"] for m in messages if "from" in m}
     return _envelope(
         {
             "contacts": [{"profile": {"name": name}, "wa_id": sender} for sender in senders],
             "messages": list(messages),
-        }
+        },
+        phone_number_id,
     )
 
 

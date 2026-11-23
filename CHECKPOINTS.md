@@ -33,7 +33,7 @@ Date: 2026-11-21
 Built:
 * `app/webhook/routes.py`: `GET /webhook` answers Meta's verification handshake. `POST /webhook` checks the signature, logs each incoming message, skips status updates and reactions, ignores repeat deliveries of the same message id, answers 200 right away and sends the reply in a background task.
 * `app/webhook/parser.py`: turns Meta's payload into `IncomingMessage` (`app/models/message.py`). Nothing outside `app/webhook` sees Meta's payload shape.
-* `app/webhook/client.py`: async `httpx` call to the Graph API `/{phone_number_id}/messages` endpoint. A 401 error names the likely cause (expired temporary token).
+* `app/webhook/client.py`: async `httpx` call to the Graph API `/{phone_number_id}/messages` endpoint. A 401 error names the likely causes (revoked or replaced System User token) and where to make a new one.
 * `app/webhook/security.py`: `X-Hub-Signature-256` check.
 * `app/config.py`: settings read from `.env` through `pydantic-settings`.
 
@@ -55,6 +55,12 @@ Deviations and notes:
   * ngrok was first started on port 80 instead of 8000, so Meta's verification got a 502 from ngrok. ngrok must forward to the port uvicorn runs on.
   * The Messaging account (WhatsApp Business Account) that owns the test number was subscribed to a different Meta app, not Munshi Dev, so Meta never sent message events to our webhook even though verification passed. Fixed by calling `POST /{messaging_account_id}/subscribed_apps` with the Munshi Dev token. `GET` on the same path lists the subscribed apps. The other app is still subscribed too.
   * The server reads `.env` only at startup, and `--reload` does not watch `.env`, so restart the server after changing it.
+
+Follow up fixes (2026-11-23), made after a review of Phase 1 and before starting Phase 2:
+* Only messages sent to the configured business number (`WHATSAPP_PHONE_NUMBER_ID`, matched against `metadata.phone_number_id` in the payload) are answered. Messages to any other number on the same WhatsApp business account are logged and skipped. Reason: the webhook receives events for every number on the account, but replies always go out from the configured number, so a second number would otherwise get its customers answered from the wrong one. A payload with no business number is skipped as well.
+* The 401 error text and the `.env.example` comments now describe the permanent System User token instead of the temporary API Setup token.
+* The other Meta app that is still subscribed to the WhatsApp business account is not sending replies. The only automatic reply seen on the phone is our own Phase 1 placeholder ("Munshi is still being set up"), so the subscription was left alone.
+* Verified: `pytest` passes, 51 tests (5 new: four parser tests for the business number filter, one route test showing a message to another number gets no reply). A read only Graph API call confirmed the `WHATSAPP_PHONE_NUMBER_ID` in `.env` is the test number, so live messages still pass the filter.
 
 ## Phase 2: Google Sheets connector
 

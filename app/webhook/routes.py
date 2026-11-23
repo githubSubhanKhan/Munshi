@@ -116,7 +116,7 @@ async def receive_webhook(
         raise HTTPException(status_code=400, detail="Body is not valid JSON")
 
     logger.debug("Webhook payload: %s", payload)
-    for message in extract_messages(payload):
+    for message in extract_messages(payload, settings.whatsapp_phone_number_id):
         if recent_ids.check_and_add(message.message_id):
             logger.info("Skipping repeat delivery of message %s", message.message_id)
             continue

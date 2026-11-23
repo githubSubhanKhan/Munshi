@@ -34,12 +34,17 @@ def test_send_text_posts_expected_request_and_returns_message_id():
     }
 
 
-def test_expired_token_error_mentions_regenerating_it():
+def test_rejected_token_error_names_the_setting_and_where_to_make_a_new_one():
     def handler(request):
-        return httpx.Response(401, json={"error": {"message": "Session has expired", "code": 190}})
+        return httpx.Response(401, json={"error": {"message": "The session has been invalidated", "code": 190}})
 
-    with pytest.raises(WhatsAppSendError, match="WHATSAPP_TOKEN"):
+    with pytest.raises(WhatsAppSendError) as error:
         asyncio.run(make_client(handler).send_text("923001234567", "Hello"))
+    message = str(error.value)
+    assert "WHATSAPP_TOKEN" in message
+    assert "System users" in message
+    assert "API Setup" not in message
+    assert "session has been invalidated" in message
 
 
 def test_api_error_includes_meta_error_text():

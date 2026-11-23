@@ -44,9 +44,10 @@ class WhatsAppClient:
 
         if response.status_code == 401:
             raise WhatsAppSendError(
-                "WhatsApp API rejected the access token (401). Temporary tokens from the API Setup page are "
-                "short lived; generate a new one there, update WHATSAPP_TOKEN in .env and restart the server. "
-                f"{response.text}"
+                "WhatsApp API rejected the access token in WHATSAPP_TOKEN (401). Likely causes: the token was "
+                "revoked or replaced by a newer one, or the system user lost access to the app or the WhatsApp "
+                "account. Generate a new token in Meta Business Settings > Users > System users, put it in .env "
+                f"and restart the server. {response.text}"
             )
         if response.is_error:
             raise WhatsAppSendError(f"WhatsApp API returned {response.status_code}: {response.text}")

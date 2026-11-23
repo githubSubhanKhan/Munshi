@@ -10,7 +10,15 @@ from app.config import Settings, get_settings
 from app.main import app
 from app.webhook.client import WhatsAppSendError
 from app.webhook.routes import RecentMessageIds, get_recent_message_ids, get_whatsapp_client
-from tests.payloads import SENDER, media_message, messages_payload, reaction_message, status_payload, text_message
+from tests.payloads import (
+    PHONE_NUMBER_ID,
+    SENDER,
+    media_message,
+    messages_payload,
+    reaction_message,
+    status_payload,
+    text_message,
+)
 
 APP_SECRET = "test-app-secret"
 VERIFY_TOKEN = "test-verify-token"
@@ -31,7 +39,7 @@ class FakeWhatsAppClient:
 def make_settings(**overrides) -> Settings:
     values = {
         "whatsapp_token": "test-token",
-        "whatsapp_phone_number_id": "123",
+        "whatsapp_phone_number_id": PHONE_NUMBER_ID,
         "whatsapp_verify_token": VERIFY_TOKEN,
         "whatsapp_app_secret": APP_SECRET,
     }
@@ -154,6 +162,15 @@ def test_several_messages_in_one_event_each_get_a_reply(client, whatsapp):
     post_signed(client, payload)
     assert len(whatsapp.sent) == 2
     assert "one" in whatsapp.sent[0][1] and "two" in whatsapp.sent[1][1]
+
+
+def test_message_to_another_business_number_gets_no_reply(client, whatsapp, caplog):
+    payload = messages_payload(text_message(message_id="wamid.ELSEWHERE"), phone_number_id="OTHER_NUMBER")
+    with caplog.at_level(logging.INFO, logger="app.webhook.parser"):
+        response = post_signed(client, payload)
+    assert response.status_code == 200
+    assert whatsapp.sent == []
+    assert "another business number" in caplog.text
 
 
 def test_failed_send_is_logged_and_still_acknowledged(client, caplog):
