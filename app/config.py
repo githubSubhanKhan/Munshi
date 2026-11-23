@@ -26,6 +26,11 @@ class Settings(BaseSettings):
     # How long menu data read from the sheet is reused before the sheet is read again.
     menu_cache_seconds: float = 30.0
 
+    # Language model (Google Gemini), used only by app/nlp.
+    llm_api_key: str = ""
+    llm_model: str = "gemini-3.5-flash-lite"
+    llm_timeout_seconds: float = 20.0
+
 
 @lru_cache
 def get_settings() -> Settings:

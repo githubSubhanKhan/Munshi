@@ -10,3 +10,6 @@ __pycache__/
 # Secrets
 .env
 credentials/
+
+# VirtualBox VM setup (machine specific: holds this PC's SSH public key)
+.vm/

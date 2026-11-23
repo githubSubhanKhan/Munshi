@@ -11,7 +11,7 @@ Read order for a new session: `CLAUDE.md` first, then `CHECKPOINTS.md` to see wh
 ## Tech stack
 
 * Backend: Python, FastAPI
-* LLM: Claude via the Anthropic API (used for intent classification, RAG answers, and structured order extraction)
+* LLM: Google Gemini via the `google-genai` SDK (used for intent classification, RAG answers, and structured order extraction)
 * Voice transcription: OpenAI Whisper API
 * Data store: Google Sheets (via `gspread`) for version 1, with a planned migration to PostgreSQL once there is a real pilot
 * Session and cart state: Redis
@@ -70,6 +70,8 @@ Munshi/
    ```
 
    If Windows Application Control blocks `uvicorn.exe` inside the venv, run `python -m uvicorn app.main:app --reload` instead. It starts the same server.
+
+   If Windows Smart App Control blocks compiled packages such as `pydantic_core` ("An Application Control policy has blocked this file"), run the project inside a Linux VM or WSL instead. The "Development environment" section of `CHECKPOINTS.md` describes the VirtualBox setup used on the main development PC.
 
    If `requests` prints a `RequestsDependencyWarning` about `charset_normalizer`, Application Control is blocking that package's compiled module too. Reinstall it as pure Python with `pip install --force-reinstall --no-deps --no-binary charset_normalizer charset_normalizer`.
 
