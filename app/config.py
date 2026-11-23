@@ -18,6 +18,14 @@ class Settings(BaseSettings):
     whatsapp_app_secret: str = ""
     whatsapp_api_version: str = "v27.0"
 
+    # Google Sheets, used only by app/sheets.
+    google_sheets_credentials_path: str = "credentials/service_account.json"
+    google_sheet_id: str = ""
+    # Name of the tab that holds the menu.
+    google_sheets_menu_tab: str = "Menu"
+    # How long menu data read from the sheet is reused before the sheet is read again.
+    menu_cache_seconds: float = 30.0
+
 
 @lru_cache
 def get_settings() -> Settings:

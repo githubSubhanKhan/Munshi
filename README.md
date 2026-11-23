@@ -33,6 +33,7 @@ Munshi/
     voice/                  Voice note download and transcription
     models/                 Pydantic models for messages, orders, menu items
     notify/                 Restaurant side order notifications
+  scripts/                  Developer scripts, run as modules (python -m scripts.show_menu)
   tests/
   credentials/              Google service account JSON (ignored by git)
   .env.example
@@ -69,6 +70,10 @@ Munshi/
    ```
 
    If Windows Application Control blocks `uvicorn.exe` inside the venv, run `python -m uvicorn app.main:app --reload` instead. It starts the same server.
+
+   If `requests` prints a `RequestsDependencyWarning` about `charset_normalizer`, Application Control is blocking that package's compiled module too. Reinstall it as pure Python with `pip install --force-reinstall --no-deps --no-binary charset_normalizer charset_normalizer`.
+
+   To fill an empty development sheet with a sample menu, run `python -m scripts.seed_sample_menu`. To print the menu as the app reads it, run `python -m scripts.show_menu`.
 
    Run the tests with `pytest`.
 

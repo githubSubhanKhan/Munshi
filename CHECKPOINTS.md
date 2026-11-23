@@ -64,9 +64,37 @@ Follow up fixes (2026-11-23), made after a review of Phase 1 and before starting
 
 ## Phase 2: Google Sheets connector
 
-Status: not started
+Status: complete
 
-Planned change from `PHASES.md`: the sheet gets one row per sellable variant, with a `variant` column added to the schema (item id, name, variant, category, price, stock quantity, available flag). Reason: order extraction returns a variant, and variants such as half and full plate usually differ in both price and stock, so each needs its own row. The sheet is a sample built for development, not a real restaurant's sheet, so its layout is ours to choose.
+Date: 2026-11-23
+
+Built:
+* `app/models/menu.py`: `MenuItem` (item_id, name, variant, category, price as `Decimal`, stock_quantity, available), frozen so cached menu data cannot be changed in place. `display_name` gives "Chicken Biryani (Half)", `can_be_ordered` is available and stock above zero.
+* `app/sheets/google_source.py`: the only module that imports gspread. Reads the menu tab with raw values (numbers as numbers, checkboxes as booleans), keeps the opened tab between reads, 15 second request timeout, and turns every setup mistake (missing key file, invalid key, sheet not shared, wrong sheet id, missing tab, rate limit, network failure) into a `MenuError` whose message says what to fix.
+* `app/sheets/menu_rows.py`: turns cell values into `MenuItem` objects. Headers are matched loosely ("Stock Quantity" works) and columns may be in any order. Blank rows are ignored. A row with a bad cell, or a repeated item_id, is skipped with a warning naming the row number, so one typo does not take the whole menu offline.
+* `app/sheets/menu.py`: `MenuRepository.get_menu()` caches the menu for `MENU_CACHE_SECONDS` (default 30), reads the sheet in a worker thread so the event loop is not blocked, and lets simultaneous requests share one read. `force_refresh=True` skips the cache, for the stock check right before an order is confirmed (Phase 7). `get_menu_repository()` builds the shared instance from settings.
+* `scripts/seed_sample_menu.py`: fills an empty sheet with a 25 row sample menu (renames the empty `Sheet1` to `Menu`, bold frozen header, checkboxes in `available`). Refuses to touch a tab that has data unless `--overwrite` is given.
+* `scripts/show_menu.py`: the milestone script. Prints every item grouped by category with price, stock, and status, read live from the sheet.
+
+Sheet layout: tab `Menu` of the "Munshi Menu" Google Sheet, columns item_id, name, variant, category, price, stock_quantity, available. One row per sellable variant, and item_id is unique per row (for example `BIR-CHK-H` and `BIR-CHK-F` for half and full Chicken Biryani), since orders and stock updates need one key per row. The sample includes an out of stock item (Mutton Karahi Half, stock 0) and two switched off items (Malai Boti, Gulab Jamun) for testing those answers later.
+
+Verified:
+* `python -m scripts.seed_sample_menu` printed "Wrote 25 menu rows to the 'Menu' tab of 'Munshi Menu'".
+* `python -m scripts.show_menu` printed all 25 items in 7 categories with the right prices, stock, and status (for example `BIR-CHK-H Chicken Biryani (Half) Rs 450 stock 20 available`, `KAR-MUT-H Mutton Karahi (Half) Rs 1,900 stock 0 OUT OF STOCK`, `BBQ-MALAI Malai Boti Rs 750 stock 12 switched off`).
+* Live round trip from a scratch script: first read gave price 450 (3.5 seconds, includes signing in and opening the sheet), changed cell E2 in the sheet to 475, a read within 30 seconds still gave 450 from the cache in under a millisecond, a forced refresh gave 475 in 0.3 seconds, then E2 was set back to 450 and read back as 450.
+* `pytest` passes, 106 tests (55 new: row parsing, the cache, and the setup error messages, all without network access).
+
+How to run it again: `python -m scripts.show_menu` from the project root.
+
+Deviations and notes:
+* `variant` column added to the schema in `PHASES.md`, one row per sellable variant. Reason: order extraction returns a variant, and variants such as half and full plate usually differ in both price and stock, so each needs its own row. The sheet is a sample built for development, not a real restaurant's sheet, so its layout is ours to choose.
+* The milestone uses a script, not a temporary endpoint, so the menu is not exposed over the ngrok URL.
+* `scripts/seed_sample_menu.py` imports gspread directly. It is a development tool that sets up the sample sheet itself, and the app never imports it, so `app/sheets` is still the only app code that knows about Google Sheets.
+* The service account is authorised with the spreadsheets scope only, not Drive, so it can reach only sheets shared with it. The Google Drive API is not enabled in the Cloud project and is not needed.
+* A blank `available` cell counts as not available, the same as an unticked checkbox. A blank price or stock makes the row invalid (skipped with a warning) instead of guessing a value.
+* New settings: `GOOGLE_SHEETS_MENU_TAB` (default `Menu`) and `MENU_CACHE_SECONDS` (default 30). Added `gspread` to `requirements.txt`.
+* On this machine Windows Application Control blocks the compiled module of `charset_normalizer` (pulled in by `requests`), which made every gspread import print a `RequestsDependencyWarning`. Fixed by reinstalling the same version as pure Python (`pip install --force-reinstall --no-deps --no-binary charset_normalizer charset_normalizer==3.5.3`). Only needed on this machine. A normal install on the hosting server is unaffected.
+* Google Cloud project `munshi-bot-515607`, service account `munshi-sheets`, key at `credentials/service_account.json` (ignored by git).
 
 ## Phase 3: Intent classification
 
