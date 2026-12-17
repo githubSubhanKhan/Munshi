@@ -11,6 +11,10 @@ class Settings(BaseSettings):
 
     log_level: str = "INFO"
 
+    # Shown to customers in the greeting and the menu, and given to the model. Left empty, replies
+    # leave the name out.
+    restaurant_name: str = ""
+
     # WhatsApp Cloud API, used only by app/webhook.
     whatsapp_token: str = ""
     whatsapp_phone_number_id: str = ""

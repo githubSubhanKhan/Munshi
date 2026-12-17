@@ -9,9 +9,10 @@ from typing import Annotated
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 
+from app.agent.router import IntentRouter, get_intent_router
 from app.config import Settings, get_settings
 from app.models.message import IncomingMessage
-from app.webhook.client import WhatsAppClient, WhatsAppSendError
+from app.webhook.client import WhatsAppClient, WhatsAppSendError, split_text
 from app.webhook.parser import extract_messages
 from app.webhook.security import is_valid_signature
 
@@ -22,7 +23,13 @@ router = APIRouter()
 # A reaction is an emoji on an earlier message, not something to answer.
 NO_REPLY_MESSAGE_TYPES = {"reaction"}
 
-ECHO_MAX_CHARS = 200
+# Sent when building the reply crashed, so the customer is not left with no answer at all.
+SOMETHING_WENT_WRONG_REPLY = (
+    "Sorry, something went wrong on our side. A member of our team will reply to you here shortly."
+)
+
+# How much of each reply goes into the log.
+LOGGED_REPLY_CHARS = 300
 
 
 class RecentMessageIds:
@@ -94,6 +101,7 @@ async def receive_webhook(
     settings: Annotated[Settings, Depends(get_settings)],
     client: Annotated[WhatsAppClient, Depends(get_whatsapp_client)],
     recent_ids: Annotated[RecentMessageIds, Depends(get_recent_message_ids)],
+    agent: Annotated[IntentRouter, Depends(get_intent_router)],
 ) -> dict[str, str]:
     """Meta posts every incoming message and delivery status here.
 
@@ -129,25 +137,25 @@ async def receive_webhook(
             message.text,
         )
         if message.message_type not in NO_REPLY_MESSAGE_TYPES:
-            background_tasks.add_task(send_reply, client, message)
+            background_tasks.add_task(send_reply, client, agent, message)
     return {"status": "received"}
 
 
-def build_reply(message: IncomingMessage) -> str:
-    """Phase 1 placeholder reply. Intent routing replaces it from Phase 3 onward.
-
-    Text is echoed back so a test can confirm the message was read correctly.
-    """
-    notice = "Munshi is still being set up, so this is an automatic test reply."
-    if message.text:
-        return f'Thanks for your message. We received: "{message.text[:ECHO_MAX_CHARS]}". {notice}'
-    return f"Thanks for your message. {notice}"
-
-
-async def send_reply(client: WhatsAppClient, message: IncomingMessage) -> None:
+async def send_reply(client: WhatsAppClient, agent: IntentRouter, message: IncomingMessage) -> None:
+    """Work out the reply to one message and send it, split into several messages if it is long."""
     try:
-        reply_id = await client.send_text(message.sender, build_reply(message))
-    except WhatsAppSendError as exc:
-        logger.error("Could not reply to message %s: %s", message.message_id, exc)
-        return
-    logger.info("Replied to message %s (reply id %s)", message.message_id, reply_id)
+        text = (await agent.reply_to(message)).text
+    except Exception:
+        # Runs as a background task, so nothing above would report a crash. Log it and still answer.
+        logger.exception("Could not build a reply to message %s", message.message_id)
+        text = SOMETHING_WENT_WRONG_REPLY
+
+    for part in split_text(text):
+        try:
+            reply_id = await client.send_text(message.sender, part)
+        except WhatsAppSendError as exc:
+            logger.error("Could not reply to message %s: %s", message.message_id, exc)
+            return
+        logger.info(
+            "Replied to message %s (reply id %s): %r", message.message_id, reply_id, part[:LOGGED_REPLY_CHARS]
+        )

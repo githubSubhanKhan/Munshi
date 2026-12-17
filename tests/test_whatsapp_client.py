@@ -4,7 +4,7 @@ import json
 import httpx
 import pytest
 
-from app.webhook.client import WhatsAppClient, WhatsAppSendError
+from app.webhook.client import MAX_TEXT_CHARS, WhatsAppClient, WhatsAppSendError, split_text
 
 
 def make_client(handler, token: str = "test-token", phone_number_id: str = "123456") -> WhatsAppClient:
@@ -78,3 +78,39 @@ def test_missing_config_fails_without_calling_the_api(token, phone_number_id):
 
     with pytest.raises(WhatsAppSendError, match="not set"):
         asyncio.run(make_client(handler, token, phone_number_id).send_text("923001234567", "Hello"))
+
+
+# Splitting long replies
+
+
+def test_short_text_is_one_message():
+    assert split_text("  Raita is Rs 80.\n") == ["Raita is Rs 80."]
+
+
+def test_empty_text_is_no_message():
+    assert split_text("  \n") == []
+
+
+def test_long_text_breaks_at_blank_lines_first():
+    text = "aaaa bbbb\ncccc\n\ndddd eeee"
+    assert split_text(text, limit=16) == ["aaaa bbbb\ncccc", "dddd eeee"]
+
+
+def test_long_text_without_blank_lines_breaks_at_line_ends():
+    assert split_text("aaaa bbbb\ncccc dddd", limit=12) == ["aaaa bbbb", "cccc dddd"]
+
+
+def test_long_line_breaks_at_spaces():
+    assert split_text("aaaa bbbb cccc", limit=10) == ["aaaa bbbb", "cccc"]
+
+
+def test_word_longer_than_the_limit_is_cut():
+    assert split_text("x" * 25, limit=10) == ["x" * 10, "x" * 10, "x" * 5]
+
+
+def test_every_part_fits_the_whatsapp_limit():
+    text = "\n".join(f"• Dish number {n}: Rs {n * 10}" for n in range(1, 600))
+    parts = split_text(text)
+    assert len(parts) > 1
+    assert all(len(part) <= MAX_TEXT_CHARS for part in parts)
+    assert "\n".join(parts) == text

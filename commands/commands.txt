@@ -1,0 +1,11 @@
+cd /mnt/munshi && source ~/venvs/munshi/bin/activate
+
+python -m pytest
+python -m scripts.show_menu
+python -m scripts.classify_samples --delay 4
+python -m scripts.classify_samples "biryani kitne ki hai?"
+python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+
+curl.exe http://127.0.0.1:8000/health
+
+ngrok http --url=zealous-gamma-haziness.ngrok-free.dev 8000

@@ -4,6 +4,15 @@ from decimal import Decimal
 
 from pydantic import BaseModel, ConfigDict
 
+CURRENCY = "Rs"
+
+
+def format_price(amount: Decimal) -> str:
+    """A price as customers see it: Rs 450, Rs 1,100, or Rs 99.50 when it has paisa."""
+    if amount == amount.to_integral_value():
+        return f"{CURRENCY} {int(amount):,}"
+    return f"{CURRENCY} {amount:,.2f}"
+
 
 class MenuItem(BaseModel):
     """One sellable variant of a dish, for example Chicken Biryani (Half).

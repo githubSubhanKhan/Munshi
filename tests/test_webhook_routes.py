@@ -6,10 +6,17 @@ import logging
 import pytest
 from fastapi.testclient import TestClient
 
+from app.agent.router import get_intent_router
 from app.config import Settings, get_settings
 from app.main import app
-from app.webhook.client import WhatsAppSendError
-from app.webhook.routes import RecentMessageIds, get_recent_message_ids, get_whatsapp_client
+from app.models.reply import Reply
+from app.webhook.client import MAX_TEXT_CHARS, WhatsAppSendError
+from app.webhook.routes import (
+    SOMETHING_WENT_WRONG_REPLY,
+    RecentMessageIds,
+    get_recent_message_ids,
+    get_whatsapp_client,
+)
 from tests.payloads import (
     PHONE_NUMBER_ID,
     SENDER,
@@ -36,6 +43,21 @@ class FakeWhatsAppClient:
         return f"wamid.REPLY{len(self.sent)}"
 
 
+class FakeAgent:
+    """Stands in for the intent router: answers every message with a reply that names its text."""
+
+    def __init__(self, reply_text: str | None = None, crash: bool = False) -> None:
+        self.reply_text = reply_text
+        self.crash = crash
+        self.messages = []
+
+    async def reply_to(self, message):
+        self.messages.append(message)
+        if self.crash:
+            raise RuntimeError("simulated bug")
+        return Reply(text=self.reply_text or f"reply to {message.message_type}: {message.text}")
+
+
 def make_settings(**overrides) -> Settings:
     values = {
         "whatsapp_token": "test-token",
@@ -58,11 +80,17 @@ def settings():
 
 
 @pytest.fixture
-def client(whatsapp, settings):
+def agent():
+    return FakeAgent()
+
+
+@pytest.fixture
+def client(whatsapp, settings, agent):
     recent_ids = RecentMessageIds()
     app.dependency_overrides[get_settings] = lambda: settings
     app.dependency_overrides[get_whatsapp_client] = lambda: whatsapp
     app.dependency_overrides[get_recent_message_ids] = lambda: recent_ids
+    app.dependency_overrides[get_intent_router] = lambda: agent
     yield TestClient(app)
     app.dependency_overrides.clear()
 
@@ -116,13 +144,11 @@ def test_verify_rejects_everything_when_verify_token_not_configured(client, sett
 # Incoming events (POST)
 
 
-def test_text_message_gets_a_reply_that_echoes_it(client, whatsapp):
+def test_text_message_gets_the_routers_reply(client, whatsapp, agent):
     response = post_signed(client, messages_payload(text_message("Assalam o Alaikum")))
     assert response.status_code == 200
-    assert len(whatsapp.sent) == 1
-    to, body = whatsapp.sent[0]
-    assert to == SENDER
-    assert "Assalam o Alaikum" in body
+    assert whatsapp.sent == [(SENDER, "reply to text: Assalam o Alaikum")]
+    assert agent.messages[0].text == "Assalam o Alaikum"
 
 
 def test_incoming_message_is_logged(client, caplog):
@@ -132,11 +158,10 @@ def test_incoming_message_is_logged(client, caplog):
     assert "menu please" in caplog.text
 
 
-def test_non_text_message_gets_the_generic_reply(client, whatsapp):
+def test_non_text_message_is_passed_to_the_router_too(client, whatsapp):
     response = post_signed(client, messages_payload(media_message("audio")))
     assert response.status_code == 200
-    assert len(whatsapp.sent) == 1
-    assert "received" not in whatsapp.sent[0][1]
+    assert whatsapp.sent == [(SENDER, "reply to audio: None")]
 
 
 def test_status_update_gets_no_reply(client, whatsapp):
@@ -171,6 +196,23 @@ def test_message_to_another_business_number_gets_no_reply(client, whatsapp, capl
     assert response.status_code == 200
     assert whatsapp.sent == []
     assert "another business number" in caplog.text
+
+
+def test_crash_while_building_the_reply_is_logged_and_still_answered(client, whatsapp, caplog):
+    app.dependency_overrides[get_intent_router] = lambda: FakeAgent(crash=True)
+    with caplog.at_level(logging.ERROR, logger="app.webhook.routes"):
+        response = post_signed(client, messages_payload(text_message(message_id="wamid.CRASH")))
+    assert response.status_code == 200
+    assert whatsapp.sent == [(SENDER, SOMETHING_WENT_WRONG_REPLY)]
+    assert "simulated bug" in caplog.text
+    assert "wamid.CRASH" in caplog.text
+
+
+def test_long_reply_is_sent_as_several_messages(client, whatsapp):
+    paragraph = "x" * (MAX_TEXT_CHARS // 2)
+    app.dependency_overrides[get_intent_router] = lambda: FakeAgent(reply_text="\n\n".join([paragraph] * 3))
+    post_signed(client, messages_payload(text_message(message_id="wamid.LONG")))
+    assert [len(body) for _, body in whatsapp.sent] == [len(paragraph)] * 3
 
 
 def test_failed_send_is_logged_and_still_acknowledged(client, caplog):

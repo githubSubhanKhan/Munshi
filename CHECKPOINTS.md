@@ -137,7 +137,43 @@ Deviations and notes:
 
 ## Phase 4: RAG answers for informational intents
 
-Status: not started
+Status: built and checked against the live sheet and model. The live WhatsApp check (the runnable milestone) is still to do, so the phase is not complete yet.
+
+Date: 2026-12-17
+
+Built:
+* `app/agent/router.py`: `IntentRouter.reply_to(message)`, the intent router. Classifies the message, then: greeting gets a fixed welcome (the reply to salam when the customer opens with salam), menu, price and stock questions are answered from the live menu, small talk gets a fixed friendly reply, and orders, complaints, `other`, and anything the classifier was unsure about get a polite "a member of our team will reply" message with a handoff reason. Voice notes and other non text messages are asked to type instead (until Phase 8). Every handoff is logged as a WARNING starting with `HANDOFF`.
+* `app/nlp/menu_answers.py`: `MenuAnswerer.answer(question, menu)`. Sends the live menu rows (id, dish, variant, category, price, status) and the question to Gemini in structured output mode. The model returns whether the customer wants the whole menu, whether the rows can answer the question, the customer's language, the item ids it used, and the reply. The reply is then checked in code before it is used: every item id must exist in the menu, and every amount of money in the reply ("Rs 450", "Rs. 1,100", "450 rupay", "۴۵۰ روپے") must be the exact price of an item it named. Never raises.
+* `app/agent/menu_text.py`: menu text built straight from the data, no model involved. The full menu (grouped by category, a dish's variants on one line, switched off items left out, sold out items marked) and plain item lines with price and availability.
+* `app/webhook/routes.py`: the Phase 1 echo reply is gone. Each message goes to the router in the background task. A crash while building a reply is logged with its traceback and the customer still gets a "something went wrong, our team will reply" message. Replies longer than WhatsApp's limit are split at blank lines, then line ends, then spaces (`split_text` in `app/webhook/client.py`, 4000 characters per part).
+* `scripts/ask.py`: sends messages through the router exactly as the webhook does (live sheet, live model) and prints each reply, the intent, and any handoff, without WhatsApp.
+* New models: `Reply` (`app/models/reply.py`) and `MenuAnswer` (`app/models/answer.py`). `format_price` (Rs 450, Rs 1,100) moved into `app/models/menu.py` so both `app/agent` and `app/nlp` use the same price format.
+
+How the answer is chosen for menu, price and stock questions:
+* Model answer passes the checks: sent as the model wrote it.
+* Customer asked for the whole menu: the full menu is sent from the data, not written by the model, so nothing can be left out or misquoted.
+* Model answer fails a check (wrong price, a total it added up, unknown item id, empty or overlong reply): not sent. The rows it named are sent as plain lines from the data instead, or the full menu if it named none.
+* Model call fails (rate limit, timeout): the full menu is sent from the data.
+* The rows cannot answer the question (spice level, ingredients, deals): handoff.
+* The menu sheet cannot be read, or has no items: handoff.
+
+Verified so far:
+* `pytest` passes, 234 tests in the VM (88 new: router branches, the answer checks, menu text, message splitting, and the webhook calling the router).
+* `python -m scripts.ask --delay 8` against the live sheet and `gemini-3.5-flash-lite`, 13 sample messages. Every price in every reply matched the sheet. "what's on the menu" got the full 25 item menu from the data (Malai Boti and Gulab Jamun left out as switched off, Mutton Karahi Half marked sold out). "how much is the biryani" got both biryanis with Half and Full prices. "aaj mutton karahi hai?" said Half is sold out and Full is Rs 3,600. "Is malai boti available?" said it is not being served and suggested Chicken Tikka and Seekh Kabab. "Do you have pizza?" said it is not on the menu. "Is the biryani spicy?" was classified `other` and handed off. "2 chicken biryani bhej do" and "Can I get 10 seekh kababs?" were handed off as orders.
+* The first run replied in Roman Urdu to an English question and to an Urdu script question. Fixed by making the model name the customer's language (`customer_language`) before writing the reply. Rerun: English questions got English replies, "بریانی کتنے کی ہے؟" got an Urdu script reply, Roman Urdu got Roman Urdu.
+
+Still to do for this phase: start the server and ngrok, message the test number "what's on the menu" and "how much is the biryani" from a phone, and confirm the replies arrive and match the sheet.
+
+How to run it again: `python -m scripts.ask --delay 8` for the samples, or `python -m scripts.ask "your message"`. For WhatsApp, start uvicorn and ngrok as in Phase 1 and message the test number.
+
+Deviations and notes:
+* The whole menu goes to the model with each question, instead of a keyword search picking rows first. The model picks the rows and reports them as `item_ids`, which the code checks. Reason: a restaurant menu is tens of rows, so it fits easily in one request, and the model matches "بریانی", "biryani" and "bryani" alike, which keyword search would not. Revisit if a menu grows to several hundred rows.
+* Added a new package `app/agent` for the router (not in the README's original layout). It ties `app/nlp` and `app/sheets` together, so neither of those has to know about the other, and `app/webhook` stays only about WhatsApp.
+* The model is told not to add prices together or offer discounts, and the price check enforces it: a reply quoting a total is not sent. Totals are worked out in code in Phase 5.
+* Stock counts are given to the model, but it is told to mention them only when the customer asks how many are left or asks about a specific quantity.
+* Handoff only logs for now. Nothing notifies the restaurant yet: that arrives with Phase 9 and Phase 10. Orders are handed off until Phase 5.
+* New optional setting `RESTAURANT_NAME`, used in the greeting, the full menu title, and the model's instructions. Left empty, replies leave the name out.
+* Each informational message makes two Gemini calls (classify, then answer), so the free tier limit of 15 requests per minute allows about 7 such messages a minute. On 2026-12-17 each call took about 4 seconds (1.8 seconds in Phase 3), so a reply took about 8 seconds end to end. Merging the two calls into one is an option if speed becomes a problem.
 
 ## Phase 5: Order extraction and confirmation readback
 

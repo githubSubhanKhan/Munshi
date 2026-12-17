@@ -4,6 +4,28 @@ import httpx
 
 GRAPH_API_BASE_URL = "https://graph.facebook.com"
 REQUEST_TIMEOUT_SECONDS = 10.0
+# WhatsApp accepts up to 4096 characters in one text. The margin covers characters it may count
+# twice, such as emoji.
+MAX_TEXT_CHARS = 4000
+
+
+def split_text(text: str, limit: int = MAX_TEXT_CHARS) -> list[str]:
+    """Split text into messages WhatsApp accepts, breaking at a blank line, a line end, or a space when possible."""
+    text = text.strip()
+    parts = []
+    while len(text) > limit:
+        cut = text.rfind("\n\n", 0, limit + 1)
+        if cut <= 0:
+            cut = text.rfind("\n", 0, limit + 1)
+        if cut <= 0:
+            cut = text.rfind(" ", 0, limit + 1)
+        if cut <= 0:
+            cut = limit
+        parts.append(text[:cut].rstrip())
+        text = text[cut:].lstrip()
+    if text:
+        parts.append(text)
+    return parts
 
 
 class WhatsAppSendError(Exception):
