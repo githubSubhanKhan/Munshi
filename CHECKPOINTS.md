@@ -13,7 +13,8 @@ Format for each entry: phase, status, date, what was verified and how, and any d
   * Virtual environment at `~/venvs/munshi` in the VM. It was made with `python3 -m venv --without-pip` plus pip's official `get-pip.py`, because the `python3-venv` package is not installed and installing it needs the VM password. `sudo apt install python3-venv` is the standard way if it is ever rebuilt.
   * Port forwards, bound to 127.0.0.1 on Windows only: 2222 to the VM's SSH, and 8000 to the VM's port 8000. Run uvicorn in the VM with `--host 0.0.0.0 --port 8000`, and Windows (and ngrok on Windows) reaches it at `127.0.0.1:8000`.
   * SSH from Windows: `ssh -i ~/.ssh/munshi_vm -p 2222 subhan@127.0.0.1` (key made for this VM only). `.vm/setup.sh` (ignored by git) is the one time setup that installed the SSH server, authorised the key, and added the fstab line.
-* Running things in the VM terminal: `cd /mnt/munshi && source ~/venvs/munshi/bin/activate`, then `python -m pytest`, `python -m scripts.show_menu`, `python -m scripts.classify_samples --delay 4`, or `python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload`.
+* Running things in the VM terminal: `cd /mnt/munshi && source ~/venvs/munshi/bin/activate`, then `python -m pytest`, `python -m scripts.show_menu`, `python -m scripts.classify_samples --delay 4`, or `WATCHFILES_FORCE_POLLING=true python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload`.
+* `--reload` alone never reloads in the VM: the shared folder (`vboxsf`) sends no file change events, so code edited on Windows is ignored and the server keeps running the old code (seen on 2026-12-17, when the server kept sending the Phase 1 echo reply after Phase 4 was written). `WATCHFILES_FORCE_POLLING=true` makes the reloader check the files itself instead. Checked on 2026-12-17: with it set, touching `app/main.py` logged "WatchFiles detected changes in 'app/main.py'. Reloading..." and the server restarted.
 * Checked in the VM on 2026-11-23: `pytest` 146 passed, `scripts.show_menu` read all 25 menu items from the sheet, and uvicorn started in the VM answered `GET http://127.0.0.1:8000/health` from Windows with HTTP 200 `{"status":"ok"}` through the port forward.
 
 ## Phase 0: Project scaffolding
@@ -137,7 +138,7 @@ Deviations and notes:
 
 ## Phase 4: RAG answers for informational intents
 
-Status: built and checked against the live sheet and model. The live WhatsApp check (the runnable milestone) is still to do, so the phase is not complete yet.
+Status: complete
 
 Date: 2026-12-17
 
@@ -162,7 +163,7 @@ Verified so far:
 * `python -m scripts.ask --delay 8` against the live sheet and `gemini-3.5-flash-lite`, 13 sample messages. Every price in every reply matched the sheet. "what's on the menu" got the full 25 item menu from the data (Malai Boti and Gulab Jamun left out as switched off, Mutton Karahi Half marked sold out). "how much is the biryani" got both biryanis with Half and Full prices. "aaj mutton karahi hai?" said Half is sold out and Full is Rs 3,600. "Is malai boti available?" said it is not being served and suggested Chicken Tikka and Seekh Kabab. "Do you have pizza?" said it is not on the menu. "Is the biryani spicy?" was classified `other` and handed off. "2 chicken biryani bhej do" and "Can I get 10 seekh kababs?" were handed off as orders.
 * The first run replied in Roman Urdu to an English question and to an Urdu script question. Fixed by making the model name the customer's language (`customer_language`) before writing the reply. Rerun: English questions got English replies, "بریانی کتنے کی ہے؟" got an Urdu script reply, Roman Urdu got Roman Urdu.
 
-Still to do for this phase: start the server and ngrok, message the test number "what's on the menu" and "how much is the biryani" from a phone, and confirm the replies arrive and match the sheet.
+* Live milestone: with uvicorn running in the VM (restarted so it loaded the Phase 4 code) and ngrok forwarding to it, the developer messaged the test number from their phone, including "what's on the menu", "how much is the biryani", "biryani kitne ki hai?" and "Is malai boti available?". The developer confirmed the replies arrived on WhatsApp and were correct, live from the sheet.
 
 How to run it again: `python -m scripts.ask --delay 8` for the samples, or `python -m scripts.ask "your message"`. For WhatsApp, start uvicorn and ngrok as in Phase 1 and message the test number.
 
@@ -173,6 +174,7 @@ Deviations and notes:
 * Stock counts are given to the model, but it is told to mention them only when the customer asks how many are left or asks about a specific quantity.
 * Handoff only logs for now. Nothing notifies the restaurant yet: that arrives with Phase 9 and Phase 10. Orders are handed off until Phase 5.
 * New optional setting `RESTAURANT_NAME`, used in the greeting, the full menu title, and the model's instructions. Left empty, replies leave the name out.
+* Fix after the milestone (2026-12-17): after the live server had been idle for a while, "apke pass menu me kia hai?" got "Sorry, I cannot check the menu right now" and a handoff. The server log showed `ConnectionError(ProtocolError('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer')))` from the sheet read. gspread keeps its connection to Google open between reads, and it had been closed while idle (by Google or the VirtualBox network). Short lived scripts never hit this, since they open a new connection each time. `GoogleSheetsMenuSource.fetch_rows` now retries once, on a new connection, when a read fails with a connection error. Timeouts, rate limits and other errors are not retried. Verified with 5 new tests (239 in total pass in the VM) and a live `scripts.show_menu` read. The idle drop itself was not reproduced on demand, so watch the log for "Menu read failed on a dropped connection, retrying once" followed by a normal reply.
 * Each informational message makes two Gemini calls (classify, then answer), so the free tier limit of 15 requests per minute allows about 7 such messages a minute. On 2026-12-17 each call took about 4 seconds (1.8 seconds in Phase 3), so a reply took about 8 seconds end to end. Merging the two calls into one is an option if speed becomes a problem.
 
 ## Phase 5: Order extraction and confirmation readback

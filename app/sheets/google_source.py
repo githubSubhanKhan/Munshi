@@ -5,6 +5,7 @@ means replacing this file and keeping the rest of app/sheets.
 """
 
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,8 @@ import requests
 from gspread.utils import ValueRenderOption
 
 from app.sheets.errors import MenuError
+
+logger = logging.getLogger(__name__)
 
 # Spreadsheets shared with the service account, and nothing else in the Google account's Drive.
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
@@ -32,6 +35,20 @@ class GoogleSheetsMenuSource:
 
         Blocking network call: run it in a worker thread from async code.
         """
+        try:
+            return self._fetch_rows_once()
+        except MenuError as exc:
+            cause = exc.__cause__
+            # A timeout already made the customer wait 15 seconds, so it is not tried again.
+            if not isinstance(cause, requests.ConnectionError) or isinstance(cause, requests.Timeout):
+                raise
+            # The connection kept open since the last read can be closed while the server is idle, by
+            # Google or by the network in between, and the next read then fails with "Connection reset
+            # by peer". The failed read already dropped the old connection, so one more try uses a new one.
+            logger.warning("Menu read failed on a dropped connection, retrying once: %r", cause)
+        return self._fetch_rows_once()
+
+    def _fetch_rows_once(self) -> list[list[Any]]:
         try:
             worksheet = self._get_worksheet()
             return worksheet.get_all_values(value_render_option=ValueRenderOption.unformatted)
