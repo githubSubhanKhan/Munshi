@@ -1,35 +1,224 @@
 from decimal import Decimal
 
 from app.agent.orders import (
+    CHOOSE_PROMPT,
+    CHOOSE_THEN_CONFIRM_PROMPT,
     CONFIRM_PROMPT,
-    ISSUES_INTRO,
-    RESEND_PROMPT,
-    check_order,
+    WHAT_TO_ORDER_PROMPT,
+    apply_changes,
+    cart_order,
     format_order_summary,
+    order_one_line,
     order_reply_text,
 )
-from app.models.order import ExtractedLine, ExtractedLineStatus as S, ExtractedOrder
+from app.models.order import ExtractedLine, ExtractedLineStatus as S, ExtractedOrder, OrderAction as A
+from app.models.session import CartLine
 from tests.menu_samples import MENU, item
 
 
-def matched(item_id, quantity=1, words=None) -> ExtractedLine:
-    return ExtractedLine(customer_words=words or item_id, quantity=quantity, status=S.MATCHED, item_id=item_id)
+def add(item_id, quantity=1, words=None) -> ExtractedLine:
+    return ExtractedLine(customer_words=words or item_id, action=A.ADD, quantity=quantity, status=S.MATCHED, item_id=item_id)
 
 
-def order_of(*lines: ExtractedLine) -> ExtractedOrder:
-    return ExtractedOrder(lines=lines)
+def set_to(item_id, quantity, words=None) -> ExtractedLine:
+    return ExtractedLine(customer_words=words or item_id, action=A.SET, quantity=quantity, status=S.MATCHED, item_id=item_id)
 
 
-def reply_for(*lines: ExtractedLine, menu=MENU) -> str:
-    order, issues = check_order(order_of(*lines), menu)
-    return order_reply_text(order, issues)
+def ambiguous(words, *option_ids, action=A.ADD, quantity=1) -> ExtractedLine:
+    return ExtractedLine(customer_words=words, action=action, quantity=quantity, status=S.AMBIGUOUS, option_ids=option_ids)
 
 
-# Orders that can be made as asked
+def cart(**quantities) -> list[CartLine]:
+    """cart(BIR_CHK_F=2) is [CartLine("BIR-CHK-F", 2)]: underscores stand for the dashes in item ids."""
+    return [CartLine(item_id=key.replace("_", "-"), quantity=quantity) for key, quantity in quantities.items()]
 
 
-def test_order_is_read_back_with_line_totals_and_a_total():
-    text = reply_for(matched("BIR-CHK-F", 2), matched("SID-RAITA", 4))
+def apply(current, *lines, clear_cart=False, menu=MENU):
+    return apply_changes(current, ExtractedOrder(clear_cart=clear_cart, lines=lines), menu)
+
+
+def as_pairs(lines: list[CartLine]) -> list[tuple[str, int]]:
+    return [(line.item_id, line.quantity) for line in lines]
+
+
+# Building a cart
+
+
+def test_new_order_fills_an_empty_cart():
+    update = apply([], add("BIR-CHK-F", 2), add("SID-RAITA"))
+    assert as_pairs(update.cart) == [("BIR-CHK-F", 2), ("SID-RAITA", 1)]
+    assert update.issues == []
+    assert not update.open_question
+
+
+def test_adding_puts_new_items_after_the_existing_ones():
+    update = apply(cart(BIR_CHK_F=2), add("SID-RAITA"))
+    assert as_pairs(update.cart) == [("BIR-CHK-F", 2), ("SID-RAITA", 1)]
+
+
+def test_adding_an_item_already_in_the_cart_adds_to_its_quantity():
+    update = apply(cart(BIR_CHK_F=2), add("BIR-CHK-F", 1))
+    assert as_pairs(update.cart) == [("BIR-CHK-F", 3)]
+
+
+def test_same_item_twice_in_one_message_is_added_up():
+    update = apply([], add("SID-RAITA", 2), add("BIR-CHK-H"), add("SID-RAITA", 1))
+    assert as_pairs(update.cart) == [("SID-RAITA", 3), ("BIR-CHK-H", 1)]
+
+
+# Changing a cart
+
+
+def test_set_changes_the_quantity():
+    update = apply(cart(BIR_CHK_F=2, SID_RAITA=1), set_to("BIR-CHK-F", 3))
+    assert as_pairs(update.cart) == [("BIR-CHK-F", 3), ("SID-RAITA", 1)]
+
+
+def test_set_to_zero_removes_the_item():
+    update = apply(cart(BIR_CHK_F=2, SID_RAITA=1), set_to("SID-RAITA", 0, words="raita hata do"))
+    assert as_pairs(update.cart) == [("BIR-CHK-F", 2)]
+    assert update.issues == []
+
+
+def test_removing_an_item_not_in_the_cart_says_so():
+    update = apply(cart(BIR_CHK_F=2), set_to("SID-RAITA", 0, words="raita"))
+    assert as_pairs(update.cart) == [("BIR-CHK-F", 2)]
+    assert update.issues == ['• "raita": Raita is not in your order.']
+
+
+def test_switching_a_variant_is_a_removal_and_an_addition():
+    update = apply(cart(BIR_CHK_H=2, SID_RAITA=1), set_to("BIR-CHK-H", 0), add("BIR-CHK-F", 2))
+    assert as_pairs(update.cart) == [("SID-RAITA", 1), ("BIR-CHK-F", 2)]
+
+
+def test_lowering_a_quantity_is_always_possible():
+    update = apply(cart(KAR_MUT_F=4), set_to("KAR-MUT-F", 1))
+    assert as_pairs(update.cart) == [("KAR-MUT-F", 1)]
+
+
+def test_clear_cart_empties_it():
+    update = apply(cart(BIR_CHK_F=2, SID_RAITA=1), clear_cart=True)
+    assert update.cart == []
+    assert update.issues == []
+
+
+def test_clear_cart_with_new_lines_starts_a_new_order():
+    update = apply(cart(BIR_CHK_F=2), add("BBQ-TIKKA", 2), clear_cart=True)
+    assert as_pairs(update.cart) == [("BBQ-TIKKA", 2)]
+
+
+def test_change_to_an_ambiguous_item_uses_the_only_option_in_the_cart():
+    # "remove the biryani" when only the full one is in the order can only mean the full one.
+    update = apply(cart(BIR_CHK_F=2, SID_RAITA=1), ambiguous("biryani", "BIR-CHK-H", "BIR-CHK-F", action=A.SET, quantity=0))
+    assert as_pairs(update.cart) == [("SID-RAITA", 1)]
+    assert not update.open_question
+
+
+def test_change_to_an_ambiguous_item_asks_which_when_several_are_in_the_cart():
+    update = apply(cart(BIR_CHK_H=1, BIR_CHK_F=2), ambiguous("biryani", "BIR-CHK-H", "BIR-CHK-F", action=A.SET, quantity=0))
+    assert as_pairs(update.cart) == [("BIR-CHK-H", 1), ("BIR-CHK-F", 2)]
+    assert update.issues == ['• "biryani": which one? Chicken Biryani (Half), Chicken Biryani (Full)']
+    assert update.open_question
+
+
+def test_change_to_an_ambiguous_item_with_none_in_the_cart():
+    update = apply(cart(SID_RAITA=1), ambiguous("biryani", "BIR-CHK-H", "BIR-CHK-F", action=A.SET, quantity=0))
+    assert update.issues == ['• "biryani": that is not in your order.']
+
+
+# What cannot be ordered
+
+
+def test_switched_off_item_is_not_added():
+    update = apply([], add("BBQ-MALAI", 2, words="malai boti"))
+    assert update.cart == []
+    assert update.issues == ['• "malai boti": Malai Boti is not available right now.']
+
+
+def test_sold_out_item_is_not_added():
+    update = apply([], add("KAR-MUT-H", words="half mutton karahi"))
+    assert update.issues == ['• "half mutton karahi": Mutton Karahi (Half) is sold out.']
+
+
+def test_more_than_the_stock_leaves_the_cart_as_it_was():
+    update = apply(cart(KAR_MUT_F=2), set_to("KAR-MUT-F", 10))
+    assert as_pairs(update.cart) == [("KAR-MUT-F", 2)]
+    assert update.issues == ["• Mutton Karahi (Full): only 4 left."]
+
+
+def test_adding_past_the_stock_counts_what_is_already_in_the_cart():
+    update = apply(cart(KAR_MUT_F=3), add("KAR-MUT-F", 2))
+    assert as_pairs(update.cart) == [("KAR-MUT-F", 3)]
+    assert update.issues == ["• Mutton Karahi (Full): only 4 left."]
+
+
+def test_ambiguous_addition_asks_which_one_with_prices():
+    update = apply([], ambiguous("biryani", "BIR-CHK-H", "BIR-CHK-F"))
+    assert update.issues == ['• "biryani": which one? Chicken Biryani (Half) Rs 450, Chicken Biryani (Full) Rs 850']
+    assert update.open_question
+
+
+def test_ambiguous_addition_leaves_out_options_that_cannot_be_ordered():
+    update = apply([], ambiguous("mutton karahi", "KAR-MUT-H", "KAR-MUT-F"))
+    assert update.issues == ['• "mutton karahi": only Mutton Karahi (Full) is available, at Rs 3,600.']
+    assert not update.open_question
+
+
+def test_ambiguous_addition_with_no_option_available():
+    update = apply([], ambiguous("boti", "BBQ-MALAI", "KAR-MUT-H"))
+    assert update.issues == ['• "boti": not available right now.']
+
+
+def test_item_not_on_the_menu():
+    pizza = ExtractedLine(customer_words="pizza", quantity=1, status=S.NOT_ON_MENU)
+    assert apply([], pizza).issues == ['• "pizza": not on our menu.']
+
+
+def test_unclear_line_is_never_added():
+    line = ExtractedLine(customer_words="wo cheez", quantity=1, status=S.UNCLEAR)
+    update = apply([], line)
+    assert update.cart == []
+    assert update.issues == ['• "wo cheez": I could not tell which item you mean.']
+
+
+# The cart checked against the menu as it is now
+
+
+def test_item_switched_off_since_it_was_added_is_taken_out():
+    update = apply(cart(BBQ_MALAI=1, SID_RAITA=1))
+    assert as_pairs(update.cart) == [("SID-RAITA", 1)]
+    assert update.issues == ["• Malai Boti is no longer available, so I took it out of your order."]
+
+
+def test_item_gone_from_the_menu_is_taken_out():
+    update = apply(cart(PIZZA_L=1))
+    assert update.cart == []
+    assert update.issues == ["• PIZZA-L is no longer on our menu, so I took it out of your order."]
+
+
+def test_item_whose_stock_fell_below_the_cart_quantity_is_taken_out():
+    update = apply(cart(KAR_MUT_F=6))
+    assert update.cart == []
+    assert update.issues == ["• Mutton Karahi (Full): only 4 left, so I took it out of your order."]
+
+
+# Pricing and the reply
+
+
+def test_cart_is_priced_from_the_menu():
+    order = cart_order(cart(KAR_MUT_F=2, BIR_CHK_H=3, SID_RAITA=1), MENU)
+    assert order.total == Decimal("3600") * 2 + Decimal("450") * 3 + Decimal("80")
+
+
+def test_prices_with_paisa_add_up_exactly():
+    menu = [item("TEA", "Chai", None, "Drinks", "99.50")]
+    order = cart_order([CartLine(item_id="TEA", quantity=3)], menu)
+    assert order.total == Decimal("298.50")
+    assert "*Total: Rs 298.50*" in format_order_summary(order)
+
+
+def test_clean_readback_asks_for_yes():
+    text = order_reply_text(cart_order(cart(BIR_CHK_F=2, SID_RAITA=4), MENU), [], open_question=False)
     assert text == (
         "Here is your order:\n"
         "• 2 x Chicken Biryani (Full): Rs 1,700\n"
@@ -40,108 +229,33 @@ def test_order_is_read_back_with_line_totals_and_a_total():
     )
 
 
-def test_total_is_worked_out_from_menu_prices():
-    order, issues = check_order(order_of(matched("KAR-MUT-F", 2), matched("BIR-CHK-H", 3), matched("SID-RAITA")), MENU)
-    assert issues == []
-    assert order.total == Decimal("3600") * 2 + Decimal("450") * 3 + Decimal("80")
+def test_readback_with_notes_puts_them_first():
+    notes = ['• "pizza": not on our menu.']
+    text = order_reply_text(cart_order(cart(BBQ_TIKKA=2), MENU), notes, open_question=False)
+    assert text.startswith('• "pizza": not on our menu.\n\nHere is your order:\n• 2 x Chicken Tikka: Rs 900')
+    assert text.endswith(CONFIRM_PROMPT)
 
 
-def test_prices_with_paisa_add_up_exactly():
-    menu = [item("TEA", "Chai", None, "Drinks", "99.50")]
-    order, _ = check_order(order_of(matched("TEA", 3)), menu)
-    assert order.total == Decimal("298.50")
-    assert "*Total: Rs 298.50*" in format_order_summary(order)
+def test_readback_with_an_open_question_asks_for_the_choice_first():
+    notes = ['• "biryani": which one? Chicken Biryani (Half) Rs 450, Chicken Biryani (Full) Rs 850']
+    text = order_reply_text(cart_order(cart(SID_RAITA=1), MENU), notes, open_question=True)
+    assert "*Total: Rs 80*" in text
+    assert text.endswith(CHOOSE_THEN_CONFIRM_PROMPT)
 
 
-def test_same_item_twice_becomes_one_line_with_quantities_added():
-    order, issues = check_order(order_of(matched("SID-RAITA", 2), matched("BIR-CHK-H"), matched("SID-RAITA", 1)), MENU)
-    assert issues == []
-    assert [(line.item.item_id, line.quantity) for line in order.lines] == [("SID-RAITA", 3), ("BIR-CHK-H", 1)]
-
-
-def test_quantity_equal_to_stock_is_fine():
-    order, issues = check_order(order_of(matched("KAR-MUT-F", 4)), MENU)
-    assert issues == []
-    assert order.lines[0].quantity == 4
-
-
-# Lines that cannot be made as asked
-
-
-def test_switched_off_item_is_not_ordered():
-    order, issues = check_order(order_of(matched("BBQ-MALAI", 2, words="malai boti")), MENU)
-    assert order.lines == ()
-    assert issues == ['• "malai boti": Malai Boti is not available right now.']
-
-
-def test_sold_out_item_is_not_ordered():
-    _, issues = check_order(order_of(matched("KAR-MUT-H", words="half mutton karahi")), MENU)
-    assert issues == ['• "half mutton karahi": Mutton Karahi (Half) is sold out.']
-
-
-def test_more_than_the_stock_is_not_ordered_or_capped():
-    order, issues = check_order(order_of(matched("KAR-MUT-F", 10)), MENU)
-    assert order.lines == ()
-    assert issues == ["• Mutton Karahi (Full): only 4 left."]
-
-
-def test_stock_is_checked_against_the_added_up_quantity():
-    _, issues = check_order(order_of(matched("KAR-MUT-F", 3), matched("KAR-MUT-F", 2)), MENU)
-    assert issues == ["• Mutton Karahi (Full): only 4 left."]
-
-
-def test_ambiguous_line_asks_which_one_with_prices():
-    line = ExtractedLine(customer_words="biryani", quantity=1, status=S.AMBIGUOUS, option_ids=("BIR-CHK-H", "BIR-CHK-F"))
-    _, issues = check_order(order_of(line), MENU)
-    assert issues == ['• "biryani": which one? Chicken Biryani (Half) Rs 450, Chicken Biryani (Full) Rs 850']
-
-
-def test_ambiguous_line_leaves_out_options_that_cannot_be_ordered():
-    line = ExtractedLine(
-        customer_words="mutton karahi", quantity=1, status=S.AMBIGUOUS, option_ids=("KAR-MUT-H", "KAR-MUT-F")
-    )
-    _, issues = check_order(order_of(line), MENU)
-    assert issues == ['• "mutton karahi": only Mutton Karahi (Full) is available, at Rs 3,600.']
-
-
-def test_ambiguous_line_with_no_option_available():
-    line = ExtractedLine(customer_words="boti", quantity=1, status=S.AMBIGUOUS, option_ids=("BBQ-MALAI", "KAR-MUT-H"))
-    _, issues = check_order(order_of(line), MENU)
-    assert issues == ['• "boti": not available right now.']
-
-
-def test_item_not_on_the_menu():
-    line = ExtractedLine(customer_words="pizza", quantity=1, status=S.NOT_ON_MENU)
-    _, issues = check_order(order_of(line), MENU)
-    assert issues == ['• "pizza": not on our menu.']
-
-
-def test_unclear_line_is_never_ordered():
-    line = ExtractedLine(customer_words="wo cheez", quantity=1, status=S.UNCLEAR)
-    order, issues = check_order(order_of(line), MENU)
-    assert order.lines == ()
-    assert issues == ['• "wo cheez": I could not tell which item you mean.']
-
-
-# The reply when something needs changing
-
-
-def test_reply_with_issues_names_the_fine_lines_and_asks_for_the_order_again_without_a_total():
-    pizza = ExtractedLine(customer_words="pizza", quantity=1, status=S.NOT_ON_MENU)
-    text = reply_for(pizza, matched("BBQ-TIKKA", 2))
-    assert text == (
-        f"{ISSUES_INTRO}\n"
-        '• "pizza": not on our menu.\n'
-        "\n"
-        "The rest is fine: 2 x Chicken Tikka.\n"
-        "\n"
-        f"{RESEND_PROMPT}"
-    )
+def test_empty_order_with_a_question_asks_only_for_the_choice():
+    notes = ['• "biryani": which one? Chicken Biryani (Half) Rs 450, Chicken Biryani (Full) Rs 850']
+    text = order_reply_text(cart_order([], MENU), notes, open_question=True)
     assert "Total" not in text
-    assert "YES" not in text
+    assert text.endswith(CHOOSE_PROMPT)
 
 
-def test_reply_with_only_issues_has_no_fine_lines():
-    text = reply_for(matched("BBQ-MALAI", words="malai boti"))
-    assert "The rest is fine" not in text
-    assert text.endswith(RESEND_PROMPT)
+def test_empty_order_without_a_question_asks_what_to_order():
+    text = order_reply_text(cart_order([], MENU), ['• "pizza": not on our menu.'], open_question=False)
+    assert text == f'• "pizza": not on our menu.\n\n{WHAT_TO_ORDER_PROMPT}'
+
+
+def test_order_on_one_line():
+    assert order_one_line(cart_order(cart(BIR_CHK_F=2, SID_RAITA=1), MENU)) == (
+        "2 x Chicken Biryani (Full), 1 x Raita, total Rs 1,780"
+    )

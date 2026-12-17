@@ -3,7 +3,6 @@
 import hmac
 import json
 import logging
-from collections import OrderedDict
 from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
@@ -12,6 +11,7 @@ from fastapi.responses import PlainTextResponse
 from app.agent.router import IntentRouter, get_intent_router
 from app.config import Settings, get_settings
 from app.models.message import IncomingMessage
+from app.session.store import SessionError, SessionStore, get_session_store
 from app.webhook.client import WhatsAppClient, WhatsAppSendError, split_text
 from app.webhook.parser import extract_messages
 from app.webhook.security import is_valid_signature
@@ -30,34 +30,6 @@ SOMETHING_WENT_WRONG_REPLY = (
 
 # How much of each reply goes into the log.
 LOGGED_REPLY_CHARS = 300
-
-
-class RecentMessageIds:
-    """Remembers recent message ids, so a message Meta delivers twice is only handled once.
-
-    Lives in process memory: it resets on restart and is not shared between workers.
-    Redis arrives in Phase 6 and can take this over.
-    """
-
-    def __init__(self, max_size: int = 1000) -> None:
-        self._ids: OrderedDict[str, None] = OrderedDict()
-        self._max_size = max_size
-
-    def check_and_add(self, message_id: str) -> bool:
-        """Record message_id. Return True if it had already been recorded."""
-        if message_id in self._ids:
-            return True
-        self._ids[message_id] = None
-        if len(self._ids) > self._max_size:
-            self._ids.popitem(last=False)
-        return False
-
-
-_recent_message_ids = RecentMessageIds()
-
-
-def get_recent_message_ids() -> RecentMessageIds:
-    return _recent_message_ids
 
 
 def get_whatsapp_client(settings: Annotated[Settings, Depends(get_settings)]) -> WhatsAppClient:
@@ -100,7 +72,7 @@ async def receive_webhook(
     background_tasks: BackgroundTasks,
     settings: Annotated[Settings, Depends(get_settings)],
     client: Annotated[WhatsAppClient, Depends(get_whatsapp_client)],
-    recent_ids: Annotated[RecentMessageIds, Depends(get_recent_message_ids)],
+    sessions: Annotated[SessionStore, Depends(get_session_store)],
     agent: Annotated[IntentRouter, Depends(get_intent_router)],
 ) -> dict[str, str]:
     """Meta posts every incoming message and delivery status here.
@@ -125,7 +97,7 @@ async def receive_webhook(
 
     logger.debug("Webhook payload: %s", payload)
     for message in extract_messages(payload, settings.whatsapp_phone_number_id):
-        if recent_ids.check_and_add(message.message_id):
+        if await is_repeat(sessions, message.message_id):
             logger.info("Skipping repeat delivery of message %s", message.message_id)
             continue
         logger.info(
@@ -139,6 +111,16 @@ async def receive_webhook(
         if message.message_type not in NO_REPLY_MESSAGE_TYPES:
             background_tasks.add_task(send_reply, client, agent, message)
     return {"status": "received"}
+
+
+async def is_repeat(sessions: SessionStore, message_id: str) -> bool:
+    """True if the message was handled already (Meta sometimes delivers one twice)."""
+    try:
+        return await sessions.is_repeat(message_id)
+    except SessionError as exc:
+        # Answering a repeat twice is better than not answering a new message at all.
+        logger.warning("Could not check whether message %s is a repeat, handling it: %s", message_id, exc)
+        return False
 
 
 async def send_reply(client: WhatsAppClient, agent: IntentRouter, message: IncomingMessage) -> None:

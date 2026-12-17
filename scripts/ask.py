@@ -1,11 +1,13 @@
 """Send messages through the same steps a WhatsApp message goes through and print each reply,
-without WhatsApp. Uses the live menu sheet and the live model.
+without WhatsApp. Uses the live menu sheet and the live model. Carts are kept in memory for the run,
+never in Redis, so the script does not touch the live bot's sessions.
 
 Run from the project root:
     python -m scripts.ask                                    (the built in sample questions)
-    python -m scripts.ask --orders                           (the built in sample orders)
+    python -m scripts.ask --orders                           (the built in sample orders, each on its own)
+    python -m scripts.ask --conversation                     (the built in conversations, one cart each)
     python -m scripts.ask --delay 8                          (pause between messages, for the free tier rate limit)
-    python -m scripts.ask "biryani kitne ki hai?" "menu"     (your own messages)
+    python -m scripts.ask "2 full biryani" "aur ek raita"    (your own messages, as one conversation)
 """
 
 import argparse
@@ -21,6 +23,7 @@ from app.nlp.intent_classifier import IntentClassifier
 from app.nlp.llm import GeminiLLM
 from app.nlp.menu_answers import MenuAnswerer
 from app.nlp.order_extractor import OrderExtractor
+from app.session.store import InMemorySessionStore
 from app.sheets.menu import get_menu_repository
 
 SAMPLES = [
@@ -55,19 +58,44 @@ ORDER_SAMPLES = [
     ("10 full mutton karahi", "only 4 left"),
 ]
 
+# Conversations: every message in one conversation comes from the same customer and builds one cart.
+CONVERSATIONS = [
+    [
+        ("2 full chicken biryani bhej do", "2 Chicken Biryani Full, total Rs 1,700"),
+        ("aur ek raita bhi add kar do", "adds Raita, total Rs 1,780"),
+        ("biryani 3 kar do", "3 biryani, total Rs 2,630"),
+        ("raita hata do", "raita gone, total Rs 2,550"),
+        ("ek chicken karahi bhi", "asks Half or Full, no YES yet"),
+        ("full wali", "adds Chicken Karahi Full, total Rs 4,550"),
+        ("is lassi available?", "answers from the menu"),
+        ("yes", "reads the order back first (the last message was not a readback), total Rs 4,550"),
+        ("haan confirm kar do", "confirmed, passed to the team with the order"),
+    ],
+    [
+        ("2 half beef biryani", "2 Beef Biryani Half, total Rs 1,000"),
+        ("half nahi full kar do", "2 Beef Biryani Full, total Rs 1,900"),
+        ("cancel my order", "order cancelled"),
+        ("yes", "not a confirmation, since nothing was read back: no order is confirmed"),
+    ],
+]
+
 
 async def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--delay", type=float, default=0.0, help="seconds to wait between messages")
-    parser.add_argument("--orders", action="store_true", help="send the built in sample orders")
-    parser.add_argument("messages", nargs="*", help="send these messages instead of the built in samples")
+    parser.add_argument("--orders", action="store_true", help="send the built in sample orders, each on its own")
+    parser.add_argument("--conversation", action="store_true", help="send the built in conversations")
+    parser.add_argument("messages", nargs="*", help="send these messages, as one conversation")
     args = parser.parse_args()
+    # Each conversation is a list of (message, expected), sent from one customer.
     if args.messages:
-        samples = [(text, None) for text in args.messages]
+        conversations = [[(text, None) for text in args.messages]]
+    elif args.conversation:
+        conversations = CONVERSATIONS
     elif args.orders:
-        samples = ORDER_SAMPLES
+        conversations = [[sample] for sample in ORDER_SAMPLES]
     else:
-        samples = [(text, None) for text in SAMPLES]
+        conversations = [[(text, None)] for text in SAMPLES]
     # Urdu script must print on a Windows console too.
     sys.stdout.reconfigure(encoding="utf-8")
     # Shows the intent of each message, handoffs, and model answers that failed a check.
@@ -82,14 +110,23 @@ async def main() -> int:
         get_menu_repository(),
         MenuAnswerer(llm, settings.restaurant_name),
         OrderExtractor(llm, settings.restaurant_name),
+        InMemorySessionStore(settings.session_ttl_seconds),
         settings.restaurant_name,
     )
 
-    for number, (text, expected) in enumerate(samples, start=1):
+    samples = [
+        (f"local{conversation_number}", text, expected)
+        for conversation_number, conversation in enumerate(conversations, start=1)
+        for text, expected in conversation
+    ]
+    for number, (sender, text, expected) in enumerate(samples, start=1):
         if number > 1 and args.delay:
             await asyncio.sleep(args.delay)
+        if number == 1 or sender != samples[number - 2][0]:
+            if len(conversations) > 1 and any(len(conversation) > 1 for conversation in conversations):
+                print(f"\n===== Conversation with customer {sender} =====")
         message = IncomingMessage(
-            message_id=f"local.{number}", sender="local", message_type="text", text=text, timestamp=int(time.time())
+            message_id=f"local.{number}", sender=sender, message_type="text", text=text, timestamp=int(time.time())
         )
         print(f"\n[{number}] Customer: {text}")
         if expected:

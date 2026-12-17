@@ -96,3 +96,30 @@ def test_reply_schema_only_allows_known_intents_and_confidences():
     definitions = schema["$defs"]
     assert set(definitions["Intent"]["enum"]) == {i.value for i in Intent}
     assert set(definitions["Confidence"]["enum"]) == {c.value for c in Confidence}
+
+
+def test_recent_conversation_goes_before_the_message():
+    from app.models.session import Speaker, Turn
+
+    llm = FakeLLM()
+    history = [Turn(speaker=Speaker.BOT, text="Which biryani? Chicken or Beef?")]
+    asyncio.run(IntentClassifier(llm).classify("chicken full", history))
+    prompt = llm.calls[0]["prompt"]
+    assert "<conversation>\nrestaurant: Which biryani? Chicken or Beef?\n</conversation>" in prompt
+    assert prompt.index("<conversation>") < prompt.index("<message>\nchicken full\n</message>")
+
+
+def test_first_message_has_no_conversation_block():
+    llm = FakeLLM()
+    classify(llm, "hi")
+    assert "<conversation>" not in llm.calls[0]["prompt"]
+
+
+def test_conversation_block_keeps_only_the_latest_turns():
+    from app.models.session import Speaker, Turn
+    from app.nlp.conversation import PROMPT_TURNS, conversation_block
+
+    history = [Turn(speaker=Speaker.CUSTOMER, text=f"message {n}") for n in range(PROMPT_TURNS + 3)]
+    block = conversation_block(history)
+    assert "message 2\n" not in block
+    assert f"message {PROMPT_TURNS + 2}" in block

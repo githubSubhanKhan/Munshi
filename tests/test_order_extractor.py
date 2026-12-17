@@ -4,22 +4,33 @@ import logging
 import pytest
 
 from app.models.intent import Confidence
-from app.models.order import ExtractedLineStatus as S
+from app.models.order import ExtractedLineStatus as S, OrderAction as A
+from app.models.session import CartLine, Speaker, Turn
 from app.nlp.llm import LLMError
 from app.nlp.order_extractor import MAX_QUANTITY, OrderExtractor
 from tests.menu_samples import MENU
 
 
-def line(words, quantity=1, status=S.MATCHED, item_id="", option_ids=None) -> dict:
-    return {"customer_words": words, "quantity": quantity, "status": status, "item_id": item_id, "option_ids": option_ids or []}
+def line(words, quantity=1, status=S.MATCHED, item_id="", option_ids=None, action=A.ADD) -> dict:
+    return {
+        "customer_words": words,
+        "action": action,
+        "quantity": quantity,
+        "status": status,
+        "item_id": item_id,
+        "option_ids": option_ids or [],
+    }
 
 
 class FakeLLM:
     """Returns fixed order lines, or raises, and records what it was asked."""
 
-    def __init__(self, *lines: dict, confidence: Confidence = Confidence.HIGH, error: str | None = None) -> None:
+    def __init__(
+        self, *lines: dict, confidence: Confidence = Confidence.HIGH, clear_cart: bool = False, error: str | None = None
+    ) -> None:
         self.lines = list(lines)
         self.confidence = confidence
+        self.clear_cart = clear_cart
         self.error = error
         self.calls: list[dict] = []
 
@@ -27,11 +38,11 @@ class FakeLLM:
         self.calls.append({"system": system, "prompt": prompt, "schema": schema})
         if self.error:
             raise LLMError(self.error)
-        return schema(lines=self.lines, confidence=self.confidence)
+        return schema(clear_cart=self.clear_cart, lines=self.lines, confidence=self.confidence)
 
 
-def extract(llm: FakeLLM, text: str = "2 full chicken biryani aur 1 raita", restaurant_name: str = ""):
-    return asyncio.run(OrderExtractor(llm, restaurant_name).extract(text, MENU))
+def extract(llm: FakeLLM, text: str = "2 full chicken biryani aur 1 raita", restaurant_name: str = "", cart=(), history=()):
+    return asyncio.run(OrderExtractor(llm, restaurant_name).extract(text, MENU, cart, history))
 
 
 # Orders read with confidence
@@ -158,3 +169,55 @@ def test_reading_is_logged(caplog):
     with caplog.at_level(logging.INFO, logger="app.nlp.order_extractor"):
         extract(FakeLLM(line("2 full chicken biryani", 2, item_id="BIR-CHK-F")))
     assert "2 x BIR-CHK-F" in caplog.text
+
+
+# Changes to an order in progress
+
+
+def test_set_line_keeps_its_action():
+    order = extract(FakeLLM(line("biryani 3 kar do", 3, item_id="BIR-CHK-F", action=A.SET)))
+    assert not order.needs_handoff
+    assert (order.lines[0].action, order.lines[0].quantity) == (A.SET, 3)
+
+
+def test_setting_to_zero_removes_and_is_not_unclear():
+    order = extract(FakeLLM(line("raita hata do", 0, item_id="SID-RAITA", action=A.SET)))
+    assert not order.needs_handoff
+    assert order.lines[0].quantity == 0
+
+
+def test_adding_zero_is_unclear():
+    order = extract(FakeLLM(line("raita", 0, item_id="SID-RAITA", action=A.ADD)))
+    assert order.needs_handoff
+
+
+def test_cancel_with_no_lines_is_acted_on():
+    order = extract(FakeLLM(clear_cart=True), "cancel my order")
+    assert not order.needs_handoff
+    assert order.clear_cart
+    assert order.lines == ()
+
+
+def test_cancel_with_a_new_order_keeps_both():
+    order = extract(FakeLLM(line("2 tikka", 2, item_id="BBQ-TIKKA"), clear_cart=True))
+    assert order.clear_cart
+    assert order.lines[0].item_id == "BBQ-TIKKA"
+
+
+def test_prompt_shows_an_empty_order():
+    llm = FakeLLM(line("raita", item_id="SID-RAITA"))
+    extract(llm)
+    assert "Current order:\n<order>\n(empty)\n</order>" in llm.calls[0]["prompt"]
+    assert "<conversation>" not in llm.calls[0]["prompt"]
+
+
+def test_prompt_shows_the_current_order_and_the_conversation():
+    llm = FakeLLM(line("raita hata do", 0, item_id="SID-RAITA", action=A.SET))
+    cart = [CartLine(item_id="BIR-CHK-F", quantity=2), CartLine(item_id="SID-RAITA", quantity=1)]
+    history = [Turn(speaker=Speaker.CUSTOMER, text="2 full biryani aur raita"), Turn(speaker=Speaker.BOT, text="Here is your order")]
+    extract(llm, "raita hata do", cart=cart, history=history)
+    prompt = llm.calls[0]["prompt"]
+    assert "<order>\nBIR-CHK-F | quantity 2\nSID-RAITA | quantity 1\n</order>" in prompt
+    assert "<conversation>\ncustomer: 2 full biryani aur raita\nrestaurant: Here is your order\n</conversation>" in prompt
+    # The new message comes last, after the context.
+    assert prompt.index("<conversation>") < prompt.index("<message>")

@@ -8,6 +8,13 @@ from pydantic import BaseModel, ConfigDict
 from app.models.menu import MenuItem
 
 
+class OrderAction(StrEnum):
+    # Add this many of the item to the order.
+    ADD = "add"
+    # Change the item already in the order to this quantity. 0 removes it.
+    SET = "set"
+
+
 class ExtractedLineStatus(StrEnum):
     # Exactly one menu row fits.
     MATCHED = "matched"
@@ -27,6 +34,7 @@ class ExtractedLine(BaseModel):
 
     # The customer's own words for this item, quoted back when something needs fixing.
     customer_words: str
+    action: OrderAction = OrderAction.ADD
     quantity: int
     status: ExtractedLineStatus
     # For MATCHED only: the menu row, as its item_id appears in the menu.
@@ -38,6 +46,8 @@ class ExtractedLine(BaseModel):
 class ExtractedOrder(BaseModel):
     model_config = ConfigDict(frozen=True)
 
+    # The customer cancelled the whole order, or wants to start again. Applied before the lines.
+    clear_cart: bool = False
     lines: tuple[ExtractedLine, ...] = ()
     # Set when the extractor is not sure enough of the order to act on it, so a person should take over.
     handoff_reason: str | None = None

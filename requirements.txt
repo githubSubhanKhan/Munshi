@@ -5,3 +5,5 @@ pydantic-settings==2.16.3
 gspread==6.2.1
 google-genai==3.6.1
 pytest==9.2.0
+redis==8.2.1
+fakeredis[lua]==2.41.0

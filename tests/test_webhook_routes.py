@@ -10,13 +10,9 @@ from app.agent.router import get_intent_router
 from app.config import Settings, get_settings
 from app.main import app
 from app.models.reply import Reply
+from app.session.store import InMemorySessionStore, SessionError, get_session_store
 from app.webhook.client import MAX_TEXT_CHARS, WhatsAppSendError
-from app.webhook.routes import (
-    SOMETHING_WENT_WRONG_REPLY,
-    RecentMessageIds,
-    get_recent_message_ids,
-    get_whatsapp_client,
-)
+from app.webhook.routes import SOMETHING_WENT_WRONG_REPLY, get_whatsapp_client
 from tests.payloads import (
     PHONE_NUMBER_ID,
     SENDER,
@@ -58,6 +54,14 @@ class FakeAgent:
         return Reply(text=self.reply_text or f"reply to {message.message_type}: {message.text}")
 
 
+class BrokenSessionStore(InMemorySessionStore):
+    def __init__(self) -> None:
+        super().__init__(ttl_seconds=60)
+
+    async def is_repeat(self, message_id):
+        raise SessionError("Redis error (ConnectionError): Connection refused")
+
+
 def make_settings(**overrides) -> Settings:
     values = {
         "whatsapp_token": "test-token",
@@ -86,10 +90,10 @@ def agent():
 
 @pytest.fixture
 def client(whatsapp, settings, agent):
-    recent_ids = RecentMessageIds()
+    sessions = InMemorySessionStore(ttl_seconds=60)
     app.dependency_overrides[get_settings] = lambda: settings
     app.dependency_overrides[get_whatsapp_client] = lambda: whatsapp
-    app.dependency_overrides[get_recent_message_ids] = lambda: recent_ids
+    app.dependency_overrides[get_session_store] = lambda: sessions
     app.dependency_overrides[get_intent_router] = lambda: agent
     yield TestClient(app)
     app.dependency_overrides.clear()
@@ -180,6 +184,14 @@ def test_repeat_delivery_of_same_message_is_answered_once(client, whatsapp):
     assert post_signed(client, payload).status_code == 200
     assert post_signed(client, payload).status_code == 200
     assert len(whatsapp.sent) == 1
+
+
+def test_message_is_still_answered_when_repeats_cannot_be_checked(client, whatsapp, caplog):
+    app.dependency_overrides[get_session_store] = BrokenSessionStore
+    payload = messages_payload(text_message("menu", message_id="wamid.NOREDIS"))
+    assert post_signed(client, payload).status_code == 200
+    assert len(whatsapp.sent) == 1
+    assert "Connection refused" in caplog.text
 
 
 def test_several_messages_in_one_event_each_get_a_reply(client, whatsapp):

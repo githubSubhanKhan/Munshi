@@ -216,3 +216,14 @@ def test_quoted_amounts_finds_money_in_common_forms(text, expected):
 @pytest.mark.parametrize("text", ["2 pieces", "1.5 litre", "20 in stock", "4 hours", "open till 11"])
 def test_quoted_amounts_ignores_numbers_that_are_not_money(text):
     assert quoted_amounts(text) == []
+
+
+def test_recent_conversation_goes_before_the_question():
+    from app.models.session import Speaker, Turn
+
+    llm = FakeLLM("Full is Rs 850.", ["BIR-CHK-F"])
+    history = [Turn(speaker=Speaker.CUSTOMER, text="half biryani kitne ki?")]
+    asyncio.run(MenuAnswerer(llm).answer("aur full?", MENU, history))
+    prompt = llm.calls[0]["prompt"]
+    assert "<conversation>\ncustomer: half biryani kitne ki?\n</conversation>" in prompt
+    assert prompt.index("<conversation>") < prompt.index("<message>")

@@ -179,7 +179,7 @@ Deviations and notes:
 
 ## Phase 5: Order extraction and confirmation readback
 
-Status: built and checked against the live sheet and model. The live WhatsApp check (the runnable milestone) is still to do, so the phase is not complete yet.
+Status: complete
 
 Date: 2026-12-17
 
@@ -195,7 +195,7 @@ Verified so far:
 * `pytest` passes, 282 tests in the VM (43 new: the extractor's checks and handoffs, the order rules and readback text, and the router's order paths, including the real extractor priced from the menu with the model faked).
 * `python -m scripts.ask --orders --delay 8` against the live sheet and `gemini-3.5-flash-lite`: 12 of 12 as expected. "2 full chicken biryani aur 4 naan bhej do" read back as 2 x Chicken Biryani (Full) Rs 1,700 and 4 x Naan (Plain) Rs 160, total Rs 1,860. "I want a full chicken karahi, 6 roti and 2 regular cold drinks" totalled Rs 2,350, "ek half beef biryani, ek raita aur ek salad" Rs 680, "2 seekh kabab and 2 garlic naan" Rs 1,360, "Can I get 10 seekh kababs?" Rs 6,000, and the Urdu script "دو چکن بریانی فل اور ایک رائتہ" Rs 1,780. "biryani bhej do" asked which of the 4 biryanis, "1 full karahi" asked Chicken or Mutton. "2 half mutton karahi" said sold out, "malai boti 2 plate" said not available, "1 pizza aur 2 chicken tikka" said pizza is not on the menu and the tikka is fine, and "10 full mutton karahi" said only 4 left.
 
-Still to do for this phase: message an order to the test number from a phone and confirm the readback and total arrive on WhatsApp and match what was ordered.
+* Live milestone: with the server in the VM (reloaded on its own with the Phase 5 code) and ngrok forwarding to it, the developer sent orders to the test number from their phone, among them "2 full chicken biryani aur 4 naan bhej do", "ek half beef biryani, ek raita aur ek salad", "biryani bhej do", "1 pizza aur 2 chicken tikka" and "10 full mutton karahi". The developer confirmed the readbacks and totals arrived on WhatsApp and matched what was ordered.
 
 How to run it again: `python -m scripts.ask --orders --delay 8`, or `python -m scripts.ask "your order"`.
 
@@ -210,7 +210,36 @@ Deviations and notes:
 
 ## Phase 6: Session and cart state with Redis
 
-Status: not started
+Status: built and checked against the live sheet and model, with carts in memory. Redis is not installed in the VM yet, and the live WhatsApp conversation (the runnable milestone) is still to do, so the phase is not complete yet.
+
+Date: 2026-12-17
+
+Built:
+* `app/models/session.py`: `Session` per customer phone number, holding the cart (`CartLine`: item_id and quantity), the stage, and the last 10 messages (customer and bot, each cut to 500 characters). Stages: `idle` (no order), `ordering` (an order is in progress, but the bot's last message was not its readback), `awaiting_confirmation` (the bot's last message read the whole order back with a total).
+* `app/session/store.py`: `RedisSessionStore` keeps each session as JSON under `munshi:session:<phone>` with a 2 hour expiry that restarts on every message (`SESSION_TTL_SECONDS`). A per customer Redis lock (`munshi:lock:<phone>`, held up to 120 seconds, waited on up to 60) means one customer's messages are handled one at a time, so two quick messages cannot both change the cart and lose one change. Handled message ids (`munshi:seen:<id>`, kept a day) replace Phase 1's in process repeat check, so repeats are caught across restarts and workers. Every Redis failure becomes a `SessionError` naming `REDIS_URL`. `InMemorySessionStore` does the same in process memory, for tests, and is used when `REDIS_URL` is empty (with a warning in the log).
+* `app/nlp/conversation.py`: the last 6 messages go to the classifier, the menu answerer and the order extractor as context, before the new message. The classifier prompt gained rules for follow ups: a short answer to the bot's question about an order is `order_intent`, and a plain yes straight after a readback is `order_confirmation`.
+* `app/nlp/order_extractor.py`: now also gets the current cart, and each line has an action: `add` (this many more) or `set` (the new total for an item already in the order, 0 removes it). A variant switch ("half nahi full kar do") is a set to 0 plus an add. `clear_cart` covers "cancel my order". A set to 0 is allowed, an add of 0 is unclear.
+* `app/agent/orders.py`: `apply_changes` applies the lines to the cart in code. It first checks the cart against the menu as it is now (items switched off, sold out, or with stock below the cart quantity since they were added are taken out, with a note). A change that cannot be made (not available, sold out, more than the stock, removing something not in the order) leaves the cart as it was and becomes a note. "Remove the biryani" with only one biryani in the order removes that one, and with two it asks which. Every order message is answered with notes first, then the whole order with a total.
+* `app/agent/router.py`: `order_intent` and `order_modification` both update the cart. A YES confirms only when the bot's last message was a clean readback of this exact cart, with no open "which one?" question, and the cart still checks out against the menu. Otherwise the order is read back first ("Please check your order before confirming."). Confirming does not touch stock until Phase 7: for now it clears the cart and hands off with the whole order in the handoff reason (for example "Customer confirmed this order, which the bot cannot finalise until Phase 7: 3 x Chicken Biryani (Full), 1 x Chicken Karahi (Full), total Rs 4,550"). When the session store cannot be reached, menu questions are still answered without memory, and anything about orders is handed off. A failed save is logged and the reply is still sent.
+* The menu answerer is told not to end with a yes or no question about ordering ("would you like to add one?"), since a plain yes does not say which item or how many.
+* `scripts/ask.py --conversation`: two sample conversations, each message sent from the same customer with an in memory cart, so the script never touches the live bot's Redis sessions.
+
+Verified so far:
+* `pytest` passes, 353 tests in the VM (71 new: cart changes and checks, both session stores including expiry, repeats, locking and Redis being down, the router across whole conversations including when a YES counts, and context in the prompts). The Redis store is tested against `fakeredis`, so the tests need no Redis server.
+* `python -m scripts.ask --conversation --delay 8` against the live sheet and `gemini-3.5-flash-lite`. Conversation one: "2 full chicken biryani bhej do" (Rs 1,700), "aur ek raita bhi add kar do" (Rs 1,780), "biryani 3 kar do" (Rs 2,630), "raita hata do" (Rs 2,550), "ek chicken karahi bhi" (asked Half or Full, no YES asked), "full wali" (added Chicken Karahi Full, Rs 4,550), "is lassi available?" (answered from the menu), "yes" (read the order back first, since the last message was not a readback), "haan confirm kar do" (confirmed and handed off with the whole order). Conversation two: "2 half beef biryani" (Rs 1,000), "half nahi full kar do" (2 x Beef Biryani Full, Rs 1,900), "cancel my order" (cancelled). A final "yes" with no order was classified `other` and handed off, which is safe: nothing was confirmed.
+* `python -m scripts.classify_samples --delay 4` after the classifier prompt change: still 35 of 35.
+
+Still to do for this phase: install Redis in the VM (`sudo apt install -y redis-server`, then `redis-cli ping` should answer PONG), then on WhatsApp add an item, add another, then change one, and confirm the replies build one accurate cart. `redis-cli get munshi:session:<phone>` shows the stored session.
+
+How to run it again: `python -m scripts.ask --conversation --delay 8`, or `python -m scripts.ask "message one" "message two"` for your own conversation.
+
+Deviations and notes:
+* Adding and changing go through one extraction call that sees the cart, rather than a separate path for each intent. The classifier's `order_intent` and `order_modification` therefore lead to the same handler, so a borderline call between the two ("add a raita") cannot send a message down the wrong path.
+* Phase 5 asked the customer to send the whole order again after a problem. With memory, the bot now keeps what it could add, notes the rest, and the customer answers just the question.
+* The cart is checked against the menu as cached (up to 30 seconds old). Phase 7 checks it again, fresh, before stock is changed.
+* Confirmed orders are not saved anywhere yet. The handoff log line carries the whole order until Phase 7 writes orders to the sheet.
+* The in memory lock (used without Redis) only works for one worker, the same as the old repeat check. Redis is needed for more than one.
+* Added `redis` and `fakeredis[lua]` to `requirements.txt` (fakeredis only for the tests).
 
 ## Phase 7: Order confirmation and stock update
 

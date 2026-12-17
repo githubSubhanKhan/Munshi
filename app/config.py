@@ -35,6 +35,11 @@ class Settings(BaseSettings):
     llm_model: str = "gemini-3.5-flash-lite"
     llm_timeout_seconds: float = 20.0
 
+    # Session store, used only by app/session. Left empty, sessions are kept in process memory.
+    redis_url: str = ""
+    # A customer's cart and recent messages are forgotten after this long without a message.
+    session_ttl_seconds: float = 2 * 3600
+
 
 @lru_cache
 def get_settings() -> Settings:

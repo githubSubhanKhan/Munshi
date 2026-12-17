@@ -8,21 +8,31 @@ from app.agent.router import IntentRouter
 from app.models.answer import MenuAnswer, MenuAnswerOutcome
 from app.models.intent import Confidence, Intent, IntentResult
 from app.models.message import IncomingMessage
-from app.models.order import ExtractedLine, ExtractedLineStatus, ExtractedOrder
+from app.models.order import ExtractedLine, ExtractedLineStatus, ExtractedOrder, OrderAction
+from app.models.session import CartLine, Session, Speaker, Stage
 from app.nlp.menu_answers import MenuAnswerer
 from app.nlp.order_extractor import OrderExtractor
+from app.session.store import InMemorySessionStore, SessionError
 from app.sheets.errors import MenuError
 from tests.menu_samples import MALAI_BOTI, MENU
 
+PHONE = "923001234567"
+
 
 class FakeClassifier:
-    def __init__(self, intent: Intent = Intent.GREETING, handoff_reason: str | None = None) -> None:
-        self.result = IntentResult(intent=intent, confidence=Confidence.HIGH, handoff_reason=handoff_reason)
-        self.texts: list[str] = []
+    """Returns the given intents in turn (the last one repeats), and records what it was given."""
 
-    async def classify(self, text):
+    def __init__(self, *intents: Intent, handoff_reason: str | None = None) -> None:
+        self.intents = list(intents) or [Intent.GREETING]
+        self.handoff_reason = handoff_reason
+        self.texts: list[str] = []
+        self.histories: list[list] = []
+
+    async def classify(self, text, history=()):
         self.texts.append(text)
-        return self.result
+        self.histories.append(list(history))
+        intent = self.intents.pop(0) if len(self.intents) > 1 else self.intents[0]
+        return IntentResult(intent=intent, confidence=Confidence.HIGH, handoff_reason=self.handoff_reason)
 
 
 class FakeMenu:
@@ -43,40 +53,86 @@ class FakeAnswerer:
         self.answer_to_give = answer or MenuAnswer(outcome=MenuAnswerOutcome.ANSWERED, text="Raita is Rs 80.")
         self.calls: list[tuple[str, list]] = []
 
-    async def answer(self, question, menu):
+    async def answer(self, question, menu, history=()):
         self.calls.append((question, menu))
         return self.answer_to_give
 
 
-class FakeExtractor:
-    def __init__(self, order: ExtractedOrder | None = None) -> None:
-        self.order = order or ExtractedOrder(
-            lines=(
-                ExtractedLine(customer_words="2 full chicken biryani", quantity=2, status=ExtractedLineStatus.MATCHED, item_id="BIR-CHK-F"),
-            )
-        )
-        self.calls: list[tuple[str, list]] = []
-
-    async def extract(self, text, menu):
-        self.calls.append((text, menu))
-        return self.order
-
-
-def message(text: str | None = "hello", message_type: str = "text") -> IncomingMessage:
-    return IncomingMessage(
-        message_id="wamid.R1", sender="923001234567", message_type=message_type, text=text, timestamp=1763700000
+def matched(item_id: str, quantity: int = 1, action: OrderAction = OrderAction.ADD) -> ExtractedLine:
+    return ExtractedLine(
+        customer_words=f"{quantity} {item_id}", action=action, quantity=quantity, status=ExtractedLineStatus.MATCHED, item_id=item_id
     )
 
 
-def reply_to(msg, classifier=None, menu=None, answerer=None, extractor=None, restaurant_name: str = ""):
-    router = IntentRouter(
+def order(*lines: ExtractedLine, clear_cart: bool = False) -> ExtractedOrder:
+    return ExtractedOrder(clear_cart=clear_cart, lines=lines)
+
+
+class FakeExtractor:
+    """Returns the given orders in turn (the last one repeats), and records what it was given."""
+
+    def __init__(self, *orders: ExtractedOrder) -> None:
+        self.orders = list(orders) or [order(matched("BIR-CHK-F", 2))]
+        self.calls: list[tuple[str, list]] = []
+        self.carts: list[list] = []
+        self.histories: list[list] = []
+
+    async def extract(self, text, menu, cart=(), history=()):
+        self.calls.append((text, menu))
+        self.carts.append([(line.item_id, line.quantity) for line in cart])
+        self.histories.append(list(history))
+        return self.orders.pop(0) if len(self.orders) > 1 else self.orders[0]
+
+
+class BrokenStore(InMemorySessionStore):
+    """Fails like Redis that is not running, at the given step."""
+
+    def __init__(self, fail_on: str = "lock") -> None:
+        super().__init__(ttl_seconds=60)
+        self.fail_on = fail_on
+
+    def lock(self, phone):
+        if self.fail_on == "lock":
+            raise SessionError("Redis error (ConnectionError): Connection refused")
+        return super().lock(phone)
+
+    async def save(self, session):
+        if self.fail_on == "save":
+            raise SessionError("Redis error (ConnectionError): Connection refused")
+        await super().save(session)
+
+
+def message(text: str | None = "hello", message_type: str = "text") -> IncomingMessage:
+    return IncomingMessage(message_id="wamid.R1", sender=PHONE, message_type=message_type, text=text, timestamp=1763700000)
+
+
+def make_router(classifier=None, menu=None, answerer=None, extractor=None, sessions=None, restaurant_name: str = ""):
+    return IntentRouter(
         classifier or FakeClassifier(),
         menu or FakeMenu(),
         answerer or FakeAnswerer(),
         extractor or FakeExtractor(),
+        sessions if sessions is not None else InMemorySessionStore(ttl_seconds=60),
         restaurant_name,
     )
+
+
+def reply_to(msg, classifier=None, menu=None, answerer=None, extractor=None, sessions=None, restaurant_name: str = ""):
+    router = make_router(classifier, menu, answerer, extractor, sessions, restaurant_name)
     return asyncio.run(router.reply_to(msg))
+
+
+def chat(router: IntentRouter, *texts: str):
+    """Send several messages from the same customer, one after the other, and return the replies."""
+
+    async def main():
+        return [await router.reply_to(message(text)) for text in texts]
+
+    return asyncio.run(main())
+
+
+def stored(sessions: InMemorySessionStore) -> Session:
+    return asyncio.run(sessions.load(PHONE))
 
 
 # Messages the classifier never sees
@@ -243,7 +299,7 @@ def test_full_menu_with_everything_switched_off_hands_off():
     assert reply.needs_handoff
 
 
-# Orders
+# Orders: one message
 
 
 def test_order_is_read_back_with_a_total():
@@ -260,14 +316,12 @@ def test_order_is_read_back_with_a_total():
 def test_readback_is_logged(caplog):
     with caplog.at_level(logging.INFO, logger="app.agent.router"):
         reply_to(message("2 full chicken biryani"), classifier=FakeClassifier(Intent.ORDER_INTENT))
-    assert "Order read back: 2 x BIR-CHK-F, total 1700" in caplog.text
+    assert f"Order read back to {PHONE}: 2 x Chicken Biryani (Full), total Rs 1,700" in caplog.text
 
 
-def test_order_with_a_problem_asks_for_a_change_without_a_total():
+def test_order_with_only_a_problem_asks_what_to_order_without_a_total():
     pizza = ExtractedLine(customer_words="pizza", quantity=1, status=ExtractedLineStatus.NOT_ON_MENU)
-    reply = reply_to(
-        message("1 pizza"), classifier=FakeClassifier(Intent.ORDER_INTENT), extractor=FakeExtractor(ExtractedOrder(lines=(pizza,)))
-    )
+    reply = reply_to(message("1 pizza"), classifier=FakeClassifier(Intent.ORDER_INTENT), extractor=FakeExtractor(order(pizza)))
     assert '"pizza": not on our menu.' in reply.text
     assert "Total" not in reply.text
     assert not reply.needs_handoff
@@ -293,18 +347,211 @@ def test_order_when_the_menu_cannot_be_read_goes_to_a_person_without_asking_the_
     assert extractor.calls == []
 
 
-def test_order_change_goes_to_a_person_until_the_bot_has_memory():
+# Orders: a conversation
+
+
+def test_add_add_and_change_build_one_cart():
+    sessions = InMemorySessionStore(ttl_seconds=60)
+    router = make_router(
+        classifier=FakeClassifier(Intent.ORDER_INTENT, Intent.ORDER_INTENT, Intent.ORDER_MODIFICATION, Intent.ORDER_MODIFICATION),
+        extractor=FakeExtractor(
+            order(matched("BIR-CHK-F", 2)),
+            order(matched("SID-RAITA", 1)),
+            order(matched("BIR-CHK-F", 3, action=OrderAction.SET)),
+            order(matched("SID-RAITA", 0, action=OrderAction.SET)),
+        ),
+        sessions=sessions,
+    )
+    replies = chat(router, "2 full chicken biryani", "aur ek raita", "biryani 3 kar do", "raita hata do")
+    assert "*Total: Rs 1,700*" in replies[0].text
+    assert "*Total: Rs 1,780*" in replies[1].text
+    assert "• 3 x Chicken Biryani (Full): Rs 2,550\n• 1 x Raita: Rs 80\n*Total: Rs 2,630*" in replies[2].text
+    assert "• 3 x Chicken Biryani (Full): Rs 2,550\n*Total: Rs 2,550*" in replies[3].text
+    assert not any(reply.needs_handoff for reply in replies)
+    session = stored(sessions)
+    assert session.cart == [CartLine(item_id="BIR-CHK-F", quantity=3)]
+    assert session.stage is Stage.AWAITING_CONFIRMATION
+
+
+def test_extractor_and_classifier_get_the_cart_and_recent_conversation():
+    classifier = FakeClassifier(Intent.ORDER_INTENT)
+    extractor = FakeExtractor(order(matched("BIR-CHK-F", 2)), order(matched("SID-RAITA")))
+    router = make_router(classifier=classifier, extractor=extractor)
+    chat(router, "2 full chicken biryani", "aur ek raita")
+    assert extractor.carts == [[], [("BIR-CHK-F", 2)]]
+    history = extractor.histories[1]
+    assert [(turn.speaker, turn.text) for turn in history][0] == (Speaker.CUSTOMER, "2 full chicken biryani")
+    assert history[1].speaker is Speaker.BOT and "Total: Rs 1,700" in history[1].text
+    assert classifier.histories[0] == []
+    assert classifier.histories[1] == history
+
+
+def test_every_message_and_reply_is_remembered():
+    sessions = InMemorySessionStore(ttl_seconds=60)
+    router = make_router(classifier=FakeClassifier(Intent.SMALL_TALK), sessions=sessions)
+    chat(router, "shukriya")
+    asyncio.run(router.reply_to(message(None, "audio")))
+    history = [(turn.speaker, turn.text) for turn in stored(sessions).history]
+    assert history == [
+        (Speaker.CUSTOMER, "shukriya"),
+        (Speaker.BOT, router_module.SMALL_TALK_REPLY),
+        (Speaker.CUSTOMER, "[audio message]"),
+        (Speaker.BOT, router_module.NOT_TEXT_REPLY),
+    ]
+
+
+def test_unsure_change_leaves_the_cart_as_it_was():
+    sessions = InMemorySessionStore(ttl_seconds=60)
+    router = make_router(
+        classifier=FakeClassifier(Intent.ORDER_INTENT),
+        extractor=FakeExtractor(order(matched("BIR-CHK-F", 2)), ExtractedOrder(handoff_reason="not confident")),
+        sessions=sessions,
+    )
+    replies = chat(router, "2 full chicken biryani", "wo wala bhi")
+    assert replies[1].needs_handoff
+    assert stored(sessions).cart == [CartLine(item_id="BIR-CHK-F", quantity=2)]
+
+
+def test_question_about_an_item_waits_for_the_answer_before_asking_for_yes():
+    sessions = InMemorySessionStore(ttl_seconds=60)
+    biryani = ExtractedLine(
+        customer_words="biryani", quantity=1, status=ExtractedLineStatus.AMBIGUOUS, option_ids=("BIR-CHK-H", "BIR-CHK-F")
+    )
+    router = make_router(
+        classifier=FakeClassifier(Intent.ORDER_INTENT),
+        extractor=FakeExtractor(order(biryani, matched("SID-RAITA")), order(matched("BIR-CHK-F"))),
+        sessions=sessions,
+    )
+    first, second = chat(router, "biryani aur raita", "chicken full")
+    assert '"biryani": which one?' in first.text
+    assert first.text.endswith("Tell me which one you would like, then reply *YES* to confirm.")
+    assert "*Total: Rs 930*" in second.text
+    assert stored(sessions).stage is Stage.AWAITING_CONFIRMATION
+
+
+def test_cancel_empties_the_cart():
+    sessions = InMemorySessionStore(ttl_seconds=60)
+    router = make_router(
+        classifier=FakeClassifier(Intent.ORDER_INTENT, Intent.ORDER_MODIFICATION),
+        extractor=FakeExtractor(order(matched("BIR-CHK-F", 2)), order(clear_cart=True)),
+        sessions=sessions,
+    )
+    replies = chat(router, "2 full chicken biryani", "cancel my order")
+    assert replies[1].text == router_module.ORDER_CANCELLED_REPLY
+    assert stored(sessions).cart == []
+    assert stored(sessions).stage is Stage.IDLE
+
+
+def test_cancel_without_an_order():
+    reply = reply_to(
+        message("cancel"), classifier=FakeClassifier(Intent.ORDER_MODIFICATION), extractor=FakeExtractor(order(clear_cart=True))
+    )
+    assert reply.text == router_module.NO_ORDER_REPLY
+
+
+# Confirming
+
+
+def test_yes_straight_after_the_readback_confirms_and_clears_the_cart(caplog):
+    sessions = InMemorySessionStore(ttl_seconds=60)
+    router = make_router(classifier=FakeClassifier(Intent.ORDER_INTENT, Intent.ORDER_CONFIRMATION), sessions=sessions)
+    with caplog.at_level(logging.INFO, logger="app.agent.router"):
+        _, confirmed = chat(router, "2 full chicken biryani", "haan confirm")
+    assert confirmed.text == router_module.ORDER_CONFIRMED_REPLY
+    assert "2 x Chicken Biryani (Full), total Rs 1,700" in confirmed.handoff_reason
+    assert f"Order confirmed by {PHONE}" in caplog.text
+    assert stored(sessions).cart == []
+    assert stored(sessions).stage is Stage.IDLE
+
+
+def test_yes_after_another_message_reads_the_order_back_before_confirming():
+    sessions = InMemorySessionStore(ttl_seconds=60)
+    router = make_router(
+        classifier=FakeClassifier(Intent.ORDER_INTENT, Intent.PRICE_QUERY, Intent.ORDER_CONFIRMATION, Intent.ORDER_CONFIRMATION),
+        sessions=sessions,
+    )
+    _, _, first_yes, second_yes = chat(router, "2 full chicken biryani", "raita kitne ka hai?", "yes", "yes")
+    assert first_yes.text.startswith(router_module.CHECK_BEFORE_CONFIRMING)
+    assert "*Total: Rs 1,700*" in first_yes.text
+    assert not first_yes.needs_handoff
+    assert second_yes.text == router_module.ORDER_CONFIRMED_REPLY
+
+
+def test_yes_while_a_question_is_open_reads_the_order_back_instead():
+    biryani = ExtractedLine(
+        customer_words="biryani", quantity=1, status=ExtractedLineStatus.AMBIGUOUS, option_ids=("BIR-CHK-H", "BIR-CHK-F")
+    )
+    router = make_router(
+        classifier=FakeClassifier(Intent.ORDER_INTENT, Intent.ORDER_CONFIRMATION),
+        extractor=FakeExtractor(order(biryani, matched("SID-RAITA"))),
+    )
+    _, yes = chat(router, "biryani aur raita", "yes")
+    assert yes.text.startswith(router_module.CHECK_BEFORE_CONFIRMING)
+    assert not yes.needs_handoff
+
+
+def test_yes_after_a_readback_with_notes_but_no_question_confirms():
+    pizza = ExtractedLine(customer_words="pizza", quantity=1, status=ExtractedLineStatus.NOT_ON_MENU)
+    router = make_router(
+        classifier=FakeClassifier(Intent.ORDER_INTENT, Intent.ORDER_CONFIRMATION),
+        extractor=FakeExtractor(order(pizza, matched("BBQ-TIKKA", 2))),
+    )
+    _, yes = chat(router, "1 pizza aur 2 tikka", "yes")
+    assert yes.text == router_module.ORDER_CONFIRMED_REPLY
+
+
+def test_yes_without_an_order():
+    reply = reply_to(message("yes"), classifier=FakeClassifier(Intent.ORDER_CONFIRMATION))
+    assert reply.text == router_module.NO_ORDER_REPLY
+    assert not reply.needs_handoff
+
+
+def test_item_switched_off_before_the_yes_is_read_back_not_confirmed():
+    sessions = InMemorySessionStore(ttl_seconds=60)
+    menu = FakeMenu()
+    router = make_router(
+        classifier=FakeClassifier(Intent.ORDER_INTENT, Intent.ORDER_CONFIRMATION),
+        extractor=FakeExtractor(order(matched("BIR-CHK-F", 2), matched("BBQ-TIKKA"))),
+        menu=menu,
+        sessions=sessions,
+    )
+    chat(router, "2 full chicken biryani aur tikka")
+    menu.items = [item if item.item_id != "BBQ-TIKKA" else item.model_copy(update={"available": False}) for item in MENU]
+    (yes,) = chat(router, "yes")
+    assert "Chicken Tikka is no longer available, so I took it out of your order." in yes.text
+    assert "*Total: Rs 1,700*" in yes.text
+    assert not yes.needs_handoff
+    assert stored(sessions).stage is Stage.AWAITING_CONFIRMATION
+
+
+# When the session store is down
+
+
+def test_store_down_still_answers_menu_questions():
+    answerer = FakeAnswerer()
+    reply = reply_to(
+        message("raita kitne ka hai?"), classifier=FakeClassifier(Intent.PRICE_QUERY), answerer=answerer, sessions=BrokenStore()
+    )
+    assert reply.text == "Raita is Rs 80."
+    assert answerer.calls
+
+
+@pytest.mark.parametrize("intent", [Intent.ORDER_INTENT, Intent.ORDER_MODIFICATION, Intent.ORDER_CONFIRMATION])
+def test_store_down_hands_orders_to_a_person(intent, caplog):
     extractor = FakeExtractor()
-    reply = reply_to(message("raita hata do"), classifier=FakeClassifier(Intent.ORDER_MODIFICATION), extractor=extractor)
-    assert reply.text == router_module.ORDER_CHANGE_NOT_READY_REPLY
+    with caplog.at_level(logging.ERROR, logger="app.agent.router"):
+        reply = reply_to(message("2 biryani"), classifier=FakeClassifier(intent), extractor=extractor, sessions=BrokenStore())
+    assert reply.text == router_module.ORDERING_UNAVAILABLE_REPLY
     assert reply.needs_handoff
     assert extractor.calls == []
+    assert "Connection refused" in caplog.text
 
 
-def test_order_confirmation_goes_to_a_person_until_confirming_is_built():
-    reply = reply_to(message("haan confirm"), classifier=FakeClassifier(Intent.ORDER_CONFIRMATION))
-    assert reply.text == router_module.ORDER_CONFIRMED_REPLY
-    assert "confirmed an order" in reply.handoff_reason
+def test_failed_save_still_sends_the_reply(caplog):
+    with caplog.at_level(logging.ERROR, logger="app.agent.router"):
+        reply = reply_to(message("2 biryani"), classifier=FakeClassifier(Intent.ORDER_INTENT), sessions=BrokenStore("save"))
+    assert "*Total: Rs 1,700*" in reply.text
+    assert "Could not save the session" in caplog.text
 
 
 # Everything a person has to handle for now
@@ -366,13 +613,13 @@ class FakeOrderLLM:
         self.lines = list(lines)
 
     async def generate(self, *, system, prompt, schema):
-        return schema(lines=self.lines, confidence="high")
+        return schema(clear_cart=False, lines=self.lines, confidence="high")
 
 
 def test_order_from_the_model_is_priced_from_the_menu():
     llm = FakeOrderLLM(
-        {"customer_words": "2 full chicken biryani", "quantity": 2, "status": "matched", "item_id": "BIR-CHK-F", "option_ids": []},
-        {"customer_words": "ek raita", "quantity": 1, "status": "matched", "item_id": "SID-RAITA", "option_ids": []},
+        {"customer_words": "2 full chicken biryani", "action": "add", "quantity": 2, "status": "matched", "item_id": "BIR-CHK-F", "option_ids": []},
+        {"customer_words": "ek raita", "action": "add", "quantity": 1, "status": "matched", "item_id": "SID-RAITA", "option_ids": []},
     )
     reply = reply_to(
         message("2 full chicken biryani aur ek raita"),
