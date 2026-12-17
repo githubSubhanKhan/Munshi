@@ -3,6 +3,7 @@ without WhatsApp. Uses the live menu sheet and the live model.
 
 Run from the project root:
     python -m scripts.ask                                    (the built in sample questions)
+    python -m scripts.ask --orders                           (the built in sample orders)
     python -m scripts.ask --delay 8                          (pause between messages, for the free tier rate limit)
     python -m scripts.ask "biryani kitne ki hai?" "menu"     (your own messages)
 """
@@ -19,6 +20,7 @@ from app.models.message import IncomingMessage
 from app.nlp.intent_classifier import IntentClassifier
 from app.nlp.llm import GeminiLLM
 from app.nlp.menu_answers import MenuAnswerer
+from app.nlp.order_extractor import OrderExtractor
 from app.sheets.menu import get_menu_repository
 
 SAMPLES = [
@@ -37,13 +39,35 @@ SAMPLES = [
     "2 chicken biryani bhej do",
 ]
 
+# Orders, each with what a correct readback holds (against the sample menu from seed_sample_menu).
+ORDER_SAMPLES = [
+    ("2 full chicken biryani aur 4 naan bhej do", "2 Chicken Biryani Full Rs 1,700 + 4 Naan Plain Rs 160 = Rs 1,860"),
+    ("I want a full chicken karahi, 6 roti and 2 regular cold drinks", "Rs 2,000 + Rs 150 + Rs 200 = Rs 2,350"),
+    ("ek half beef biryani, ek raita aur ek salad", "Rs 500 + Rs 80 + Rs 100 = Rs 680"),
+    ("2 seekh kabab and 2 garlic naan", "Rs 1,200 + Rs 160 = Rs 1,360"),
+    ("Can I get 10 seekh kababs?", "10 Seekh Kabab Rs 6,000"),
+    ("دو چکن بریانی فل اور ایک رائتہ", "Rs 1,700 + Rs 80 = Rs 1,780"),
+    ("biryani bhej do", "asks which biryani (4 options)"),
+    ("1 full karahi", "asks Chicken or Mutton Karahi Full"),
+    ("2 half mutton karahi", "Mutton Karahi Half sold out"),
+    ("malai boti 2 plate", "Malai Boti not available"),
+    ("1 pizza aur 2 chicken tikka", "pizza not on menu, the rest is 2 Chicken Tikka"),
+    ("10 full mutton karahi", "only 4 left"),
+]
+
 
 async def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--delay", type=float, default=0.0, help="seconds to wait between messages")
+    parser.add_argument("--orders", action="store_true", help="send the built in sample orders")
     parser.add_argument("messages", nargs="*", help="send these messages instead of the built in samples")
     args = parser.parse_args()
-    messages = args.messages or SAMPLES
+    if args.messages:
+        samples = [(text, None) for text in args.messages]
+    elif args.orders:
+        samples = ORDER_SAMPLES
+    else:
+        samples = [(text, None) for text in SAMPLES]
     # Urdu script must print on a Windows console too.
     sys.stdout.reconfigure(encoding="utf-8")
     # Shows the intent of each message, handoffs, and model answers that failed a check.
@@ -54,16 +78,22 @@ async def main() -> int:
     # More retries than the live bot uses, so a free tier rate limit slows the run instead of failing it.
     llm = GeminiLLM(settings.llm_api_key, settings.llm_model, settings.llm_timeout_seconds, retry_attempts=6)
     router = IntentRouter(
-        IntentClassifier(llm), get_menu_repository(), MenuAnswerer(llm, settings.restaurant_name), settings.restaurant_name
+        IntentClassifier(llm),
+        get_menu_repository(),
+        MenuAnswerer(llm, settings.restaurant_name),
+        OrderExtractor(llm, settings.restaurant_name),
+        settings.restaurant_name,
     )
 
-    for number, text in enumerate(messages, start=1):
+    for number, (text, expected) in enumerate(samples, start=1):
         if number > 1 and args.delay:
             await asyncio.sleep(args.delay)
         message = IncomingMessage(
             message_id=f"local.{number}", sender="local", message_type="text", text=text, timestamp=int(time.time())
         )
         print(f"\n[{number}] Customer: {text}")
+        if expected:
+            print(f"    Expected: {expected}")
         started = time.perf_counter()
         reply = await router.reply_to(message)
         elapsed = time.perf_counter() - started

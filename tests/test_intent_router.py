@@ -8,7 +8,9 @@ from app.agent.router import IntentRouter
 from app.models.answer import MenuAnswer, MenuAnswerOutcome
 from app.models.intent import Confidence, Intent, IntentResult
 from app.models.message import IncomingMessage
+from app.models.order import ExtractedLine, ExtractedLineStatus, ExtractedOrder
 from app.nlp.menu_answers import MenuAnswerer
+from app.nlp.order_extractor import OrderExtractor
 from app.sheets.errors import MenuError
 from tests.menu_samples import MALAI_BOTI, MENU
 
@@ -46,14 +48,34 @@ class FakeAnswerer:
         return self.answer_to_give
 
 
+class FakeExtractor:
+    def __init__(self, order: ExtractedOrder | None = None) -> None:
+        self.order = order or ExtractedOrder(
+            lines=(
+                ExtractedLine(customer_words="2 full chicken biryani", quantity=2, status=ExtractedLineStatus.MATCHED, item_id="BIR-CHK-F"),
+            )
+        )
+        self.calls: list[tuple[str, list]] = []
+
+    async def extract(self, text, menu):
+        self.calls.append((text, menu))
+        return self.order
+
+
 def message(text: str | None = "hello", message_type: str = "text") -> IncomingMessage:
     return IncomingMessage(
         message_id="wamid.R1", sender="923001234567", message_type=message_type, text=text, timestamp=1763700000
     )
 
 
-def reply_to(msg, classifier=None, menu=None, answerer=None, restaurant_name: str = ""):
-    router = IntentRouter(classifier or FakeClassifier(), menu or FakeMenu(), answerer or FakeAnswerer(), restaurant_name)
+def reply_to(msg, classifier=None, menu=None, answerer=None, extractor=None, restaurant_name: str = ""):
+    router = IntentRouter(
+        classifier or FakeClassifier(),
+        menu or FakeMenu(),
+        answerer or FakeAnswerer(),
+        extractor or FakeExtractor(),
+        restaurant_name,
+    )
     return asyncio.run(router.reply_to(msg))
 
 
@@ -221,16 +243,71 @@ def test_full_menu_with_everything_switched_off_hands_off():
     assert reply.needs_handoff
 
 
+# Orders
+
+
+def test_order_is_read_back_with_a_total():
+    extractor = FakeExtractor()
+    reply = reply_to(
+        message(" 2 full chicken biryani bhej do "), classifier=FakeClassifier(Intent.ORDER_INTENT), extractor=extractor
+    )
+    assert reply.text.startswith("Here is your order:\n• 2 x Chicken Biryani (Full): Rs 1,700\n*Total: Rs 1,700*")
+    assert "YES" in reply.text
+    assert not reply.needs_handoff
+    assert extractor.calls == [("2 full chicken biryani bhej do", MENU)]
+
+
+def test_readback_is_logged(caplog):
+    with caplog.at_level(logging.INFO, logger="app.agent.router"):
+        reply_to(message("2 full chicken biryani"), classifier=FakeClassifier(Intent.ORDER_INTENT))
+    assert "Order read back: 2 x BIR-CHK-F, total 1700" in caplog.text
+
+
+def test_order_with_a_problem_asks_for_a_change_without_a_total():
+    pizza = ExtractedLine(customer_words="pizza", quantity=1, status=ExtractedLineStatus.NOT_ON_MENU)
+    reply = reply_to(
+        message("1 pizza"), classifier=FakeClassifier(Intent.ORDER_INTENT), extractor=FakeExtractor(ExtractedOrder(lines=(pizza,)))
+    )
+    assert '"pizza": not on our menu.' in reply.text
+    assert "Total" not in reply.text
+    assert not reply.needs_handoff
+
+
+def test_order_the_extractor_is_unsure_about_goes_to_a_person():
+    extractor = FakeExtractor(ExtractedOrder(handoff_reason="Order extractor was not confident about the order"))
+    reply = reply_to(message("wo wala de do"), classifier=FakeClassifier(Intent.ORDER_INTENT), extractor=extractor)
+    assert reply.text == router_module.ORDER_NOT_UNDERSTOOD_REPLY
+    assert reply.handoff_reason == "Order extractor was not confident about the order"
+
+
+def test_order_when_the_menu_cannot_be_read_goes_to_a_person_without_asking_the_model():
+    extractor = FakeExtractor()
+    reply = reply_to(
+        message("2 biryani"),
+        classifier=FakeClassifier(Intent.ORDER_INTENT),
+        menu=FakeMenu(error="Connection reset by peer"),
+        extractor=extractor,
+    )
+    assert reply.text == router_module.MENU_UNAVAILABLE_REPLY
+    assert reply.needs_handoff
+    assert extractor.calls == []
+
+
+def test_order_change_goes_to_a_person_until_the_bot_has_memory():
+    extractor = FakeExtractor()
+    reply = reply_to(message("raita hata do"), classifier=FakeClassifier(Intent.ORDER_MODIFICATION), extractor=extractor)
+    assert reply.text == router_module.ORDER_CHANGE_NOT_READY_REPLY
+    assert reply.needs_handoff
+    assert extractor.calls == []
+
+
+def test_order_confirmation_goes_to_a_person_until_confirming_is_built():
+    reply = reply_to(message("haan confirm"), classifier=FakeClassifier(Intent.ORDER_CONFIRMATION))
+    assert reply.text == router_module.ORDER_CONFIRMED_REPLY
+    assert "confirmed an order" in reply.handoff_reason
+
+
 # Everything a person has to handle for now
-
-
-@pytest.mark.parametrize("intent", [Intent.ORDER_INTENT, Intent.ORDER_MODIFICATION, Intent.ORDER_CONFIRMATION])
-def test_orders_go_to_a_person_until_ordering_is_built(intent):
-    answerer = FakeAnswerer()
-    reply = reply_to(message("2 chicken biryani bhej do"), classifier=FakeClassifier(intent), answerer=answerer)
-    assert reply.text == router_module.ORDERING_NOT_READY_REPLY
-    assert str(intent) in reply.handoff_reason
-    assert answerer.calls == []
 
 
 def test_complaint_goes_to_a_person():
@@ -245,7 +322,7 @@ def test_request_the_bot_does_not_handle_goes_to_a_person():
     assert "other" in reply.handoff_reason
 
 
-# The real answerer behind the router, with the model faked
+# The real answerer and extractor behind the router, with the model faked
 
 
 class FakeLLM:
@@ -282,3 +359,24 @@ def test_grounded_answer_from_the_model_reaches_the_customer():
         answerer=MenuAnswerer(llm),
     )
     assert reply.text == "Half biryani Rs 450 ki hai."
+
+
+class FakeOrderLLM:
+    def __init__(self, *lines: dict) -> None:
+        self.lines = list(lines)
+
+    async def generate(self, *, system, prompt, schema):
+        return schema(lines=self.lines, confidence="high")
+
+
+def test_order_from_the_model_is_priced_from_the_menu():
+    llm = FakeOrderLLM(
+        {"customer_words": "2 full chicken biryani", "quantity": 2, "status": "matched", "item_id": "BIR-CHK-F", "option_ids": []},
+        {"customer_words": "ek raita", "quantity": 1, "status": "matched", "item_id": "SID-RAITA", "option_ids": []},
+    )
+    reply = reply_to(
+        message("2 full chicken biryani aur ek raita"),
+        classifier=FakeClassifier(Intent.ORDER_INTENT),
+        extractor=OrderExtractor(llm),
+    )
+    assert "• 2 x Chicken Biryani (Full): Rs 1,700\n• 1 x Raita: Rs 80\n*Total: Rs 1,780*" in reply.text

@@ -6,7 +6,8 @@ import pytest
 
 from app.models.answer import MenuAnswerOutcome
 from app.nlp.llm import LLMError
-from app.nlp.menu_answers import MAX_REPLY_CHARS, MenuAnswerer, menu_rows_text, quoted_amounts
+from app.nlp.menu_answers import MAX_REPLY_CHARS, MenuAnswerer, quoted_amounts
+from app.nlp.menu_context import menu_rows_text
 from tests.menu_samples import MENU
 
 

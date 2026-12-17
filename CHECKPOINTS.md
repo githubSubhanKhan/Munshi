@@ -174,12 +174,39 @@ Deviations and notes:
 * Stock counts are given to the model, but it is told to mention them only when the customer asks how many are left or asks about a specific quantity.
 * Handoff only logs for now. Nothing notifies the restaurant yet: that arrives with Phase 9 and Phase 10. Orders are handed off until Phase 5.
 * New optional setting `RESTAURANT_NAME`, used in the greeting, the full menu title, and the model's instructions. Left empty, replies leave the name out.
-* Fix after the milestone (2026-12-17): after the live server had been idle for a while, "apke pass menu me kia hai?" got "Sorry, I cannot check the menu right now" and a handoff. The server log showed `ConnectionError(ProtocolError('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer')))` from the sheet read. gspread keeps its connection to Google open between reads, and it had been closed while idle (by Google or the VirtualBox network). Short lived scripts never hit this, since they open a new connection each time. `GoogleSheetsMenuSource.fetch_rows` now retries once, on a new connection, when a read fails with a connection error. Timeouts, rate limits and other errors are not retried. Verified with 5 new tests (239 in total pass in the VM) and a live `scripts.show_menu` read. The idle drop itself was not reproduced on demand, so watch the log for "Menu read failed on a dropped connection, retrying once" followed by a normal reply.
+* Fix after the milestone (2026-12-17): after the live server had been idle for a while, "apke pass menu me kia hai?" got "Sorry, I cannot check the menu right now" and a handoff. The server log showed `ConnectionError(ProtocolError('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer')))` from the sheet read. gspread keeps its connection to Google open between reads, and it had been closed while idle (by Google or the VirtualBox network). Short lived scripts never hit this, since they open a new connection each time. `GoogleSheetsMenuSource.fetch_rows` now retries once, on a new connection, when a read fails with a connection error. Timeouts, rate limits and other errors are not retried. Verified with 5 new tests (239 in total pass in the VM) and a live `scripts.show_menu` read. The idle drop itself was not reproduced on demand. Afterwards the developer left the live server idle, asked a menu question from their phone, and confirmed it was answered normally. If it happens again, the log shows "Menu read failed on a dropped connection, retrying once" followed by a normal reply.
 * Each informational message makes two Gemini calls (classify, then answer), so the free tier limit of 15 requests per minute allows about 7 such messages a minute. On 2026-12-17 each call took about 4 seconds (1.8 seconds in Phase 3), so a reply took about 8 seconds end to end. Merging the two calls into one is an option if speed becomes a problem.
 
 ## Phase 5: Order extraction and confirmation readback
 
-Status: not started
+Status: built and checked against the live sheet and model. The live WhatsApp check (the runnable milestone) is still to do, so the phase is not complete yet.
+
+Date: 2026-12-17
+
+Built:
+* `app/nlp/order_extractor.py`: `OrderExtractor.extract(text, menu)`. Sends the live menu rows and the message to Gemini in structured output mode. The model returns one line per ordered item (the customer's words, quantity, status, item_id, option_ids) and a confidence for the whole order. Status is `matched` (one row fits), `ambiguous` (several rows fit, for example "biryani" or "full karahi"), `not_on_menu`, or `unclear`. The lines are then checked in code: an item_id not on the menu, an ambiguous line without two real options, or a quantity below 1 turns the line `unclear`. The whole order is handed off when confidence is low, no items were found, any line is unclear, a quantity is above 100, or the model call fails. Never raises.
+* `app/agent/orders.py`: plain code, no model. `check_order` turns the lines into an `Order` and a list of customer facing notes: switched off, sold out, not on the menu, "which one?" with the options that can be ordered and their prices, and "only N left" when the quantity (added up across repeated lines) is above the stock. Nothing is swapped, capped or guessed. `order_reply_text` reads the order back with line totals, a total, and "Reply YES to confirm" when every line can be made. Otherwise it lists what needs changing, names the lines that are fine, gives no total, and asks for the whole order again.
+* `app/models/order.py`: `ExtractedLine`, `ExtractedOrder`, `OrderLine` and `Order` (totals worked out with `Decimal` from menu prices).
+* `app/nlp/menu_context.py`: the menu rows text and the loose item_id matching, moved out of `menu_answers.py` so the answerer and the extractor describe the menu the same way.
+* `app/agent/router.py`: `order_intent` now goes through extraction and readback. `order_modification` and `order_confirmation` still go to a person, with their own replies, since they need the order the customer is talking about (memory arrives in Phase 6) and confirming needs the stock update (Phase 7). Each readback is logged as "Order read back: 2 x BIR-CHK-F, 4 x BRD-NAAN, total 1860".
+* `scripts/ask.py --orders`: 12 sample orders, each printed with the readback a person would expect.
+
+Verified so far:
+* `pytest` passes, 282 tests in the VM (43 new: the extractor's checks and handoffs, the order rules and readback text, and the router's order paths, including the real extractor priced from the menu with the model faked).
+* `python -m scripts.ask --orders --delay 8` against the live sheet and `gemini-3.5-flash-lite`: 12 of 12 as expected. "2 full chicken biryani aur 4 naan bhej do" read back as 2 x Chicken Biryani (Full) Rs 1,700 and 4 x Naan (Plain) Rs 160, total Rs 1,860. "I want a full chicken karahi, 6 roti and 2 regular cold drinks" totalled Rs 2,350, "ek half beef biryani, ek raita aur ek salad" Rs 680, "2 seekh kabab and 2 garlic naan" Rs 1,360, "Can I get 10 seekh kababs?" Rs 6,000, and the Urdu script "دو چکن بریانی فل اور ایک رائتہ" Rs 1,780. "biryani bhej do" asked which of the 4 biryanis, "1 full karahi" asked Chicken or Mutton. "2 half mutton karahi" said sold out, "malai boti 2 plate" said not available, "1 pizza aur 2 chicken tikka" said pizza is not on the menu and the tikka is fine, and "10 full mutton karahi" said only 4 left.
+
+Still to do for this phase: message an order to the test number from a phone and confirm the readback and total arrive on WhatsApp and match what was ordered.
+
+How to run it again: `python -m scripts.ask --orders --delay 8`, or `python -m scripts.ask "your order"`.
+
+Deviations and notes:
+* The model matches each item straight to a menu row (an item_id) rather than returning a free dish name for code to match afterwards. Reason: the same as Phase 4, customers write dish names in English, Roman Urdu and Urdu script with free spelling, which name matching in code would miss. The code still checks every id against the actual rows, and prices, stock and totals never come from the model.
+* When a dish has several variants and the customer does not say which, the model may pick a variant only when one is plainly the standard one (named Plain, Regular, Normal or Standard), so "4 naan" is read as Plain Naan instead of asking every time. The readback names the variant, so the customer sees it before confirming.
+* Without conversation memory (Phase 6), the bot cannot follow up on its own question, so when something needs changing it asks the customer to send the whole order again. Phase 6 can turn this into a back and forth.
+* "Reply YES to confirm" is asked as `PHASES.md` requires, but confirming does not do anything yet: a YES is classified `order_confirmation` and handed to a person. Phase 7 makes it update the stock and record the order.
+* Stock is checked against the menu as cached (up to 30 seconds old) for the readback. Phase 7 checks it again, fresh, before an order is confirmed.
+* Order messages are in English, not the customer's language, since they are built in code from the menu data. That keeps the readback exact.
+* Each order message makes two Gemini calls (classify, then extract), the same as a menu question.
 
 ## Phase 6: Session and cart state with Redis
 

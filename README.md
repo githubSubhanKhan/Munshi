@@ -77,7 +77,7 @@ Munshi/
 
    If `requests` prints a `RequestsDependencyWarning` about `charset_normalizer`, Application Control is blocking that package's compiled module too. Reinstall it as pure Python with `pip install --force-reinstall --no-deps --no-binary charset_normalizer charset_normalizer`.
 
-   To fill an empty development sheet with a sample menu, run `python -m scripts.seed_sample_menu`. To print the menu as the app reads it, run `python -m scripts.show_menu`. To see the replies the bot would send, without WhatsApp, run `python -m scripts.ask` (or pass your own messages in quotes).
+   To fill an empty development sheet with a sample menu, run `python -m scripts.seed_sample_menu`. To print the menu as the app reads it, run `python -m scripts.show_menu`. To see the replies the bot would send, without WhatsApp, run `python -m scripts.ask` (add `--orders` for sample orders, or pass your own messages in quotes).
 
    Run the tests with `pytest`.
 

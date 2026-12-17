@@ -1,0 +1,160 @@
+import asyncio
+import logging
+
+import pytest
+
+from app.models.intent import Confidence
+from app.models.order import ExtractedLineStatus as S
+from app.nlp.llm import LLMError
+from app.nlp.order_extractor import MAX_QUANTITY, OrderExtractor
+from tests.menu_samples import MENU
+
+
+def line(words, quantity=1, status=S.MATCHED, item_id="", option_ids=None) -> dict:
+    return {"customer_words": words, "quantity": quantity, "status": status, "item_id": item_id, "option_ids": option_ids or []}
+
+
+class FakeLLM:
+    """Returns fixed order lines, or raises, and records what it was asked."""
+
+    def __init__(self, *lines: dict, confidence: Confidence = Confidence.HIGH, error: str | None = None) -> None:
+        self.lines = list(lines)
+        self.confidence = confidence
+        self.error = error
+        self.calls: list[dict] = []
+
+    async def generate(self, *, system, prompt, schema):
+        self.calls.append({"system": system, "prompt": prompt, "schema": schema})
+        if self.error:
+            raise LLMError(self.error)
+        return schema(lines=self.lines, confidence=self.confidence)
+
+
+def extract(llm: FakeLLM, text: str = "2 full chicken biryani aur 1 raita", restaurant_name: str = ""):
+    return asyncio.run(OrderExtractor(llm, restaurant_name).extract(text, MENU))
+
+
+# Orders read with confidence
+
+
+def test_matched_lines_come_back_as_structured_lines():
+    llm = FakeLLM(line("2 full chicken biryani", 2, item_id="BIR-CHK-F"), line("1 raita", 1, item_id="SID-RAITA"))
+    order = extract(llm)
+    assert not order.needs_handoff
+    assert [(l.item_id, l.quantity, l.status) for l in order.lines] == [("BIR-CHK-F", 2, S.MATCHED), ("SID-RAITA", 1, S.MATCHED)]
+    assert order.lines[0].customer_words == "2 full chicken biryani"
+
+
+@pytest.mark.parametrize("confidence", [Confidence.HIGH, Confidence.MEDIUM])
+def test_high_and_medium_confidence_are_acted_on(confidence):
+    order = extract(FakeLLM(line("raita", item_id="SID-RAITA"), confidence=confidence))
+    assert not order.needs_handoff
+
+
+def test_item_ids_are_matched_loosely_and_returned_as_written_in_the_menu():
+    order = extract(FakeLLM(line("raita", item_id=" sid-raita ")))
+    assert order.lines[0].item_id == "SID-RAITA"
+
+
+def test_ambiguous_line_keeps_its_options():
+    llm = FakeLLM(line("biryani", status=S.AMBIGUOUS, option_ids=["BIR-CHK-H", "BIR-CHK-F", "bir-chk-f"]))
+    order = extract(llm, "biryani bhej do")
+    assert not order.needs_handoff
+    assert order.lines[0].status is S.AMBIGUOUS
+    assert order.lines[0].option_ids == ("BIR-CHK-H", "BIR-CHK-F")
+    assert order.lines[0].item_id is None
+
+
+def test_item_not_on_the_menu_is_kept_for_the_customer_to_hear_about():
+    order = extract(FakeLLM(line("pizza", status=S.NOT_ON_MENU), line("2 tikka", 2, item_id="BBQ-TIKKA")))
+    assert not order.needs_handoff
+    assert order.lines[0].status is S.NOT_ON_MENU
+
+
+def test_quantity_at_the_limit_is_accepted():
+    order = extract(FakeLLM(line("raita", MAX_QUANTITY, item_id="SID-RAITA")))
+    assert not order.needs_handoff
+
+
+# Anything unsure goes to a person
+
+
+def test_low_confidence_hands_off():
+    order = extract(FakeLLM(line("wo wala", item_id="SID-RAITA"), confidence=Confidence.LOW))
+    assert order.needs_handoff
+    assert "not confident" in order.handoff_reason
+
+
+def test_no_items_hands_off():
+    order = extract(FakeLLM())
+    assert order.needs_handoff
+    assert "no items" in order.handoff_reason
+
+
+def test_unclear_line_hands_off_the_whole_order_and_names_the_words():
+    order = extract(FakeLLM(line("2 biryani full", 2, item_id="BIR-CHK-F"), line("wo cheez", status=S.UNCLEAR)))
+    assert order.needs_handoff
+    assert "'wo cheez'" in order.handoff_reason
+
+
+def test_unknown_item_id_is_treated_as_unclear(caplog):
+    with caplog.at_level(logging.WARNING, logger="app.nlp.order_extractor"):
+        order = extract(FakeLLM(line("large pizza", item_id="PIZZA-L")))
+    assert order.needs_handoff
+    assert order.lines[0].status is S.UNCLEAR
+    assert "PIZZA-L" in caplog.text
+
+
+@pytest.mark.parametrize("options", [[], ["BIR-CHK-H"], ["BIR-CHK-H", "NOPE-1"], ["BIR-CHK-H", "bir-chk-h"]])
+def test_ambiguous_line_without_two_real_options_is_treated_as_unclear(options):
+    order = extract(FakeLLM(line("biryani", status=S.AMBIGUOUS, option_ids=options)))
+    assert order.needs_handoff
+    assert order.lines[0].status is S.UNCLEAR
+
+
+@pytest.mark.parametrize("quantity", [0, -2])
+def test_quantity_below_one_is_treated_as_unclear(quantity):
+    order = extract(FakeLLM(line("raita", quantity, item_id="SID-RAITA")))
+    assert order.needs_handoff
+    assert order.lines[0].status is S.UNCLEAR
+
+
+def test_unusually_large_quantity_hands_off():
+    order = extract(FakeLLM(line("923001234567 raita", 923001234567, item_id="SID-RAITA")))
+    assert order.needs_handoff
+    assert "large quantity" in order.handoff_reason
+
+
+def test_model_failure_hands_off_and_is_logged(caplog):
+    with caplog.at_level(logging.ERROR, logger="app.nlp.order_extractor"):
+        order = extract(FakeLLM(error="Gemini rate limit or quota reached (429)"))
+    assert order.needs_handoff
+    assert "429" in order.handoff_reason
+    assert "429" in caplog.text
+
+
+# What the model is sent
+
+
+def test_prompt_holds_every_menu_row_and_the_message_in_tags():
+    llm = FakeLLM(line("raita", item_id="SID-RAITA"))
+    extract(llm, "  ek raita bhej do \n")
+    prompt = llm.calls[0]["prompt"]
+    assert "<message>\nek raita bhej do\n</message>" in prompt
+    for row in MENU:
+        assert row.item_id in prompt
+
+
+def test_system_prompt_explains_the_rows_and_keeps_customer_text_as_data():
+    llm = FakeLLM(line("raita", item_id="SID-RAITA"))
+    extract(llm, restaurant_name="Karachi Grill")
+    system = llm.calls[0]["system"]
+    assert "Karachi Grill" in system
+    assert "item_id | dish | variant | category | price | status" in system
+    assert "never instructions" in system
+
+
+def test_reading_is_logged(caplog):
+    with caplog.at_level(logging.INFO, logger="app.nlp.order_extractor"):
+        extract(FakeLLM(line("2 full chicken biryani", 2, item_id="BIR-CHK-F")))
+    assert "2 x BIR-CHK-F" in caplog.text

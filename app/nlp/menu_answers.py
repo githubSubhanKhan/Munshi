@@ -23,6 +23,7 @@ from app.models.answer import MenuAnswer, MenuAnswerOutcome
 from app.models.menu import MenuItem, format_price
 from app.nlp.intent_classifier import MAX_MESSAGE_CHARS
 from app.nlp.llm import LLMError, StructuredLLM, get_llm
+from app.nlp.menu_context import MENU_ROWS_EXPLAINED, id_key, menu_rows_text
 
 logger = logging.getLogger(__name__)
 
@@ -35,9 +36,7 @@ prices and what is available, using only the menu rows sent with each message. T
 live from the restaurant's menu, so they are correct and complete: if something is not in them,
 you do not know it.
 
-Each row is: item_id | dish | variant | category | price | status.
-A dish sold in several sizes or flavours has one row per variant, each with its own price.
-Status is "available (N in stock)", "sold out", or "not being served right now".
+{rows_explained}
 
 How to reply:
 - Reply in the language and script of the customer's message. An English message gets an
@@ -106,7 +105,7 @@ class MenuAnswerer:
     def __init__(self, llm: StructuredLLM, restaurant_name: str = "") -> None:
         self._llm = llm
         restaurant = f"{restaurant_name}, a Pakistani restaurant" if restaurant_name else "a Pakistani restaurant"
-        self._system = SYSTEM_PROMPT.format(restaurant=restaurant)
+        self._system = SYSTEM_PROMPT.format(restaurant=restaurant, rows_explained=MENU_ROWS_EXPLAINED)
 
     async def answer(self, question: str, menu: list[MenuItem]) -> MenuAnswer:
         """Answer one customer question from the given menu rows. Never raises."""
@@ -123,8 +122,8 @@ class MenuAnswerer:
         if output.wants_full_menu:
             return MenuAnswer(outcome=MenuAnswerOutcome.FULL_MENU)
 
-        by_id = {_id_key(item.item_id): item for item in menu}
-        named = [by_id[_id_key(item_id)] for item_id in output.item_ids if _id_key(item_id) in by_id]
+        by_id = {id_key(item.item_id): item for item in menu}
+        named = [by_id[id_key(item_id)] for item_id in output.item_ids if id_key(item_id) in by_id]
         item_ids = tuple(dict.fromkeys(item.item_id for item in named))
         if not output.answerable:
             return MenuAnswer(
@@ -138,15 +137,6 @@ class MenuAnswerer:
             logger.warning("Model answer not used because %s. It was: %r", problem, output.reply)
             return MenuAnswer(outcome=MenuAnswerOutcome.FAILED, item_ids=item_ids, reason=f"Answer not used: {problem}")
         return MenuAnswer(outcome=MenuAnswerOutcome.ANSWERED, text=output.reply.strip(), item_ids=item_ids)
-
-
-def menu_rows_text(menu: list[MenuItem]) -> str:
-    """The menu as the model sees it: one line per row, in the layout the system prompt describes."""
-    lines = ["item_id | dish | variant | category | price | status"]
-    for item in menu:
-        cells = (item.item_id, item.name, item.variant or "-", item.category or "-", format_price(item.price), _status(item))
-        lines.append(" | ".join(cells))
-    return "\n".join(lines)
 
 
 def quoted_amounts(text: str) -> list[Decimal]:
@@ -168,28 +158,15 @@ def _grounding_problem(output: _Answer, by_id: dict[str, MenuItem]) -> str | Non
         return "the reply is empty"
     if len(reply) > MAX_REPLY_CHARS:
         return f"the reply is {len(reply)} characters long"
-    unknown = [item_id for item_id in output.item_ids if _id_key(item_id) not in by_id]
+    unknown = [item_id for item_id in output.item_ids if id_key(item_id) not in by_id]
     if unknown:
         return f"it names item ids that are not on the menu: {', '.join(unknown)}"
-    prices = {by_id[_id_key(item_id)].price for item_id in output.item_ids}
+    prices = {by_id[id_key(item_id)].price for item_id in output.item_ids}
     wrong = [amount for amount in quoted_amounts(reply) if amount not in prices]
     if wrong:
         quoted = ", ".join(format_price(amount) for amount in wrong)
         return f"it quotes {quoted}, which is not the price of any item it names"
     return None
-
-
-def _status(item: MenuItem) -> str:
-    if not item.available:
-        return "not being served right now"
-    if item.stock_quantity <= 0:
-        return "sold out"
-    return f"available ({item.stock_quantity} in stock)"
-
-
-def _id_key(item_id: str) -> str:
-    # The model sometimes changes the case of an id or adds spaces. The sheet's ids are matched loosely.
-    return item_id.strip().casefold()
 
 
 @lru_cache
