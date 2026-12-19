@@ -12,6 +12,7 @@ Format for each entry: phase, status, date, what was verified and how, and any d
   * Shared folder `munshi` maps `C:\Projects\Munshi` to `/mnt/munshi` in the VM, mounted at boot through `/etc/fstab`. The code is edited on Windows and run in the VM, with no copying.
   * Virtual environment at `~/venvs/munshi` in the VM. It was made with `python3 -m venv --without-pip` plus pip's official `get-pip.py`, because the `python3-venv` package is not installed and installing it needs the VM password. `sudo apt install python3-venv` is the standard way if it is ever rebuilt.
   * Port forwards, bound to 127.0.0.1 on Windows only: 2222 to the VM's SSH, and 8000 to the VM's port 8000. Run uvicorn in the VM with `--host 0.0.0.0 --port 8000`, and Windows (and ngrok on Windows) reaches it at `127.0.0.1:8000`.
+  * Redis server (Ubuntu package `redis-server`) runs in the VM on its default port 6379, used by the live bot for carts and sessions since Phase 6. Only the VM uses it, so it is not forwarded to Windows.
   * SSH from Windows: `ssh -i ~/.ssh/munshi_vm -p 2222 subhan@127.0.0.1` (key made for this VM only). `.vm/setup.sh` (ignored by git) is the one time setup that installed the SSH server, authorised the key, and added the fstab line.
 * Running things in the VM terminal: `cd /mnt/munshi && source ~/venvs/munshi/bin/activate`, then `python -m pytest`, `python -m scripts.show_menu`, `python -m scripts.classify_samples --delay 4`, or `WATCHFILES_FORCE_POLLING=true python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload`.
 * `--reload` alone never reloads in the VM: the shared folder (`vboxsf`) sends no file change events, so code edited on Windows is ignored and the server keeps running the old code (seen on 2026-12-17, when the server kept sending the Phase 1 echo reply after Phase 4 was written). `WATCHFILES_FORCE_POLLING=true` makes the reloader check the files itself instead. Checked on 2026-12-17: with it set, touching `app/main.py` logged "WatchFiles detected changes in 'app/main.py'. Reloading..." and the server restarted.
@@ -210,9 +211,9 @@ Deviations and notes:
 
 ## Phase 6: Session and cart state with Redis
 
-Status: built and checked against the live sheet and model, with carts in memory. Redis is not installed in the VM yet, and the live WhatsApp conversation (the runnable milestone) is still to do, so the phase is not complete yet.
+Status: complete
 
-Date: 2026-12-17
+Date: 2026-12-19 (code built and checked on 2026-12-17, live milestone recorded on 2026-12-19)
 
 Built:
 * `app/models/session.py`: `Session` per customer phone number, holding the cart (`CartLine`: item_id and quantity), the stage, and the last 10 messages (customer and bot, each cut to 500 characters). Stages: `idle` (no order), `ordering` (an order is in progress, but the bot's last message was not its readback), `awaiting_confirmation` (the bot's last message read the whole order back with a total).
@@ -224,14 +225,14 @@ Built:
 * The menu answerer is told not to end with a yes or no question about ordering ("would you like to add one?"), since a plain yes does not say which item or how many.
 * `scripts/ask.py --conversation`: two sample conversations, each message sent from the same customer with an in memory cart, so the script never touches the live bot's Redis sessions.
 
-Verified so far:
+Verified:
 * `pytest` passes, 353 tests in the VM (71 new: cart changes and checks, both session stores including expiry, repeats, locking and Redis being down, the router across whole conversations including when a YES counts, and context in the prompts). The Redis store is tested against `fakeredis`, so the tests need no Redis server.
 * `python -m scripts.ask --conversation --delay 8` against the live sheet and `gemini-3.5-flash-lite`. Conversation one: "2 full chicken biryani bhej do" (Rs 1,700), "aur ek raita bhi add kar do" (Rs 1,780), "biryani 3 kar do" (Rs 2,630), "raita hata do" (Rs 2,550), "ek chicken karahi bhi" (asked Half or Full, no YES asked), "full wali" (added Chicken Karahi Full, Rs 4,550), "is lassi available?" (answered from the menu), "yes" (read the order back first, since the last message was not a readback), "haan confirm kar do" (confirmed and handed off with the whole order). Conversation two: "2 half beef biryani" (Rs 1,000), "half nahi full kar do" (2 x Beef Biryani Full, Rs 1,900), "cancel my order" (cancelled). A final "yes" with no order was classified `other` and handed off, which is safe: nothing was confirmed.
 * `python -m scripts.classify_samples --delay 4` after the classifier prompt change: still 35 of 35.
 
-Still to do for this phase: install Redis in the VM (`sudo apt install -y redis-server`, then `redis-cli ping` should answer PONG), then on WhatsApp add an item, add another, then change one, and confirm the replies build one accurate cart. `redis-cli get munshi:session:<phone>` shows the stored session.
+* Live milestone: the developer installed Redis in the VM (`sudo apt install -y redis-server`), so the live server uses `RedisSessionStore` through `REDIS_URL=redis://localhost:6379/0` in `.env` instead of carts in memory. With uvicorn in the VM and ngrok forwarding to it, the developer held a multi message order conversation with the test number from their phone (add an item, add another, then change one) and confirmed the replies built one accurate cart with the right total. This was reported by the developer on 2026-12-19. The VM was switched off during that session, so it was not checked again from Claude Code.
 
-How to run it again: `python -m scripts.ask --conversation --delay 8`, or `python -m scripts.ask "message one" "message two"` for your own conversation.
+How to run it again: `python -m scripts.ask --conversation --delay 8`, or `python -m scripts.ask "message one" "message two"` for your own conversation. For WhatsApp, check Redis first with `redis-cli ping` (should answer PONG), start uvicorn and ngrok as in Phase 1, and message the test number. `redis-cli get munshi:session:<phone>` shows a customer's stored session.
 
 Deviations and notes:
 * Adding and changing go through one extraction call that sees the cart, rather than a separate path for each intent. The classifier's `order_intent` and `order_modification` therefore lead to the same handler, so a borderline call between the two ("add a raita") cannot send a message down the wrong path.
