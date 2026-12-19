@@ -26,10 +26,17 @@ logger = logging.getLogger(__name__)
 KEY_PREFIX = "munshi"
 # Meta retries an unacknowledged event for a while, so handled ids are kept for a day.
 SEEN_SECONDS = 24 * 3600
-# Longest one message may hold its customer's lock: two model calls with retries, and the sheet.
-LOCK_SECONDS = 120
+# Longest one message may hold its customer's lock: two model calls with retries, and the sheet,
+# or for a YES, waiting for the stock lock and placing the order.
+LOCK_SECONDS = 180
 # How long a customer's next message waits for the previous one to finish.
 LOCK_WAIT_SECONDS = 60
+STOCK_LOCK_KEY = f"{KEY_PREFIX}:lock:stock"
+# Longest one order may hold the stock lock: opening the orders tab the first time, a fresh read of
+# the menu (retried once), and three writes, each with a 15 second timeout.
+STOCK_LOCK_SECONDS = 180
+# How long an order waits for the order before it to finish taking its stock.
+STOCK_LOCK_WAIT_SECONDS = 30
 REDIS_TIMEOUT_SECONDS = 5.0
 
 
@@ -43,6 +50,8 @@ class SessionStore(Protocol):
     async def save(self, session: Session) -> None: ...
 
     def lock(self, phone: str): ...
+
+    def stock_lock(self): ...
 
     async def is_repeat(self, message_id: str) -> bool: ...
 
@@ -74,26 +83,34 @@ class RedisSessionStore:
         except RedisError as exc:
             raise SessionError(_describe(exc)) from exc
 
-    @asynccontextmanager
-    async def lock(self, phone: str) -> AsyncIterator[None]:
+    def lock(self, phone: str):
         """Hold the customer's lock while their message is handled. Works across workers."""
-        lock = self._client.lock(
-            f"{KEY_PREFIX}:lock:{phone}", timeout=LOCK_SECONDS, blocking_timeout=LOCK_WAIT_SECONDS
+        return self._hold(
+            f"{KEY_PREFIX}:lock:{phone}", LOCK_SECONDS, LOCK_WAIT_SECONDS, f"the previous message from {phone} to finish"
         )
+
+    def stock_lock(self):
+        """Hold the one stock lock while an order takes its stock, so orders confirmed at the same
+        moment take it one after the other. Works across workers."""
+        return self._hold(STOCK_LOCK_KEY, STOCK_LOCK_SECONDS, STOCK_LOCK_WAIT_SECONDS, "another order to finish taking its stock")
+
+    @asynccontextmanager
+    async def _hold(self, key: str, seconds: int, wait_seconds: int, waiting_for: str) -> AsyncIterator[None]:
+        lock = self._client.lock(key, timeout=seconds, blocking_timeout=wait_seconds)
         try:
             acquired = await lock.acquire()
         except RedisError as exc:
             raise SessionError(_describe(exc)) from exc
         if not acquired:
-            raise SessionError(f"Waited {LOCK_WAIT_SECONDS} seconds for the previous message from {phone} to finish")
+            raise SessionError(f"Waited {wait_seconds} seconds for {waiting_for}")
         try:
             yield
         finally:
             try:
                 await lock.release()
             except (LockError, RedisError) as exc:
-                # The lock ran out before the message finished. It frees itself, so nothing is stuck.
-                logger.warning("Could not release the lock for %s: %r", phone, exc)
+                # The lock ran out before the work finished. It frees itself, so nothing is stuck.
+                logger.warning("Could not release the lock %s: %r", key, exc)
 
     async def is_repeat(self, message_id: str) -> bool:
         """Record message_id as handled. True if it had been handled already."""
@@ -114,6 +131,7 @@ class InMemorySessionStore:
         self._ttl = ttl_seconds
         self._sessions: dict[str, tuple[str, float]] = {}
         self._locks: dict[str, asyncio.Lock] = {}
+        self._stock_lock = asyncio.Lock()
         self._seen: OrderedDict[str, None] = OrderedDict()
         self._max_seen = max_seen
 
@@ -130,6 +148,11 @@ class InMemorySessionStore:
     @asynccontextmanager
     async def lock(self, phone: str) -> AsyncIterator[None]:
         async with self._locks.setdefault(phone, asyncio.Lock()):
+            yield
+
+    @asynccontextmanager
+    async def stock_lock(self) -> AsyncIterator[None]:
+        async with self._stock_lock:
             yield
 
     async def is_repeat(self, message_id: str) -> bool:

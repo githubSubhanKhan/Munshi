@@ -1,5 +1,7 @@
-"""Orders: what the order extractor read from a customer message, and the order built from it."""
+"""Orders: what the order extractor read from a customer message, the order built from it, and the
+order once it is placed."""
 
+from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
 
@@ -78,3 +80,57 @@ class Order(BaseModel):
     @property
     def total(self) -> Decimal:
         return sum((line.total for line in self.lines), Decimal(0))
+
+
+class QuotedLine(BaseModel):
+    """One line of an order as the bot read it back to the customer, at the price it quoted."""
+
+    model_config = ConfigDict(frozen=True)
+
+    item_id: str
+    quantity: int
+    unit_price: Decimal
+
+
+class OrderStatus(StrEnum):
+    # The customer confirmed and the order is being placed: its stock may not be taken yet. A row
+    # left pending means the bot stopped partway, so a person must check the stock for that order.
+    PENDING = "pending"
+    # The stock is taken and the order is final.
+    CONFIRMED = "confirmed"
+
+
+class PlacedOrder(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    # Short and easy to read out, for example 261219-K4QX. Given to the customer.
+    order_id: str
+    placed_at: datetime
+    customer_phone: str
+    customer_name: str | None = None
+    order: Order
+
+
+class PlaceOutcome(StrEnum):
+    # The stock is taken and the order recorded. The order is final.
+    PLACED = "placed"
+    # Something in the order changed since it was read back (sold out, switched off, not enough
+    # stock, or a new price), so it must be read back again. Nothing was written.
+    MENU_CHANGED = "menu_changed"
+    # The order could not be placed, and nothing that would need undoing was written.
+    FAILED = "failed"
+    # The order was recorded as pending, but taking its stock failed partway, so a person must check it.
+    NEEDS_CHECK = "needs_check"
+
+
+class PlaceResult(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    outcome: PlaceOutcome
+    # For PLACED and NEEDS_CHECK.
+    order: PlacedOrder | None = None
+    # For MENU_CHANGED: the menu as it is now.
+    menu: tuple[MenuItem, ...] = ()
+    # What went wrong and what a person should check. Set for FAILED and NEEDS_CHECK, and for a
+    # PLACED order whose status could not be set to confirmed.
+    problem: str | None = None

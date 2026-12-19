@@ -9,7 +9,7 @@ from typing import Any
 
 from app.config import get_settings
 from app.models.menu import MenuItem
-from app.sheets.google_source import GoogleSheetsMenuSource
+from app.sheets.google_source import get_google_sheets_store
 from app.sheets.menu_rows import parse_menu_rows
 
 logger = logging.getLogger(__name__)
@@ -47,13 +47,16 @@ class MenuRepository:
             logger.info("Menu loaded: %d items", len(items))
             return list(items)
 
+    def remember(self, items: list[MenuItem]) -> None:
+        """Keep this menu as the current one: just read from the store, or just changed by an order."""
+        self._items = list(items)
+        self._fetched_at = self._clock()
+
+    def forget(self) -> None:
+        """Drop the cached menu, so the next get_menu reads the store. For when the store may have changed."""
+        self._items = None
+
 
 @lru_cache
 def get_menu_repository() -> MenuRepository:
-    settings = get_settings()
-    source = GoogleSheetsMenuSource(
-        settings.google_sheets_credentials_path,
-        settings.google_sheet_id,
-        settings.google_sheets_menu_tab,
-    )
-    return MenuRepository(source.fetch_rows, settings.menu_cache_seconds)
+    return MenuRepository(get_google_sheets_store().fetch_rows, get_settings().menu_cache_seconds)

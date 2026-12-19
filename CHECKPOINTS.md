@@ -244,7 +244,40 @@ Deviations and notes:
 
 ## Phase 7: Order confirmation and stock update
 
-Status: not started
+Status: built, and checked against the live sheet and model with a script. The live WhatsApp confirmation (the runnable milestone) is still to do, so the phase is not complete yet.
+
+Date: 2026-12-19
+
+Built:
+* `app/sheets/orders.py`: `OrderBook.place(quote, phone, name)`. Places an order in four steps, ordered so a failure is always safe: (1) read the menu tab fresh, not from the cache, and check every line can still be made at the price that was read back (item still on the menu, switched on, enough stock, same price), and if not, write nothing and return `menu_changed` with the fresh menu; (2) add the order to the orders tab as `pending`; (3) take the stock of every line in one write to the menu tab; (4) set the order to `confirmed`. If step 2 fails, no stock was taken. If step 3 fails, the row stays `pending` and a person is asked to check the stock. If step 4 fails, the order is placed and a person is asked to set the status. Never raises. Updates the cached menu with the new stock, so the next readback sees it without another read.
+* `app/sheets/google_source.py`: `GoogleSheetsMenuSource` became `GoogleSheetsStore`, one connection to Google for both tabs. New writes: `write_menu_cells` (one batch request), `append_order_row` (inserts a row after the last order and returns its row number, never retried so an order cannot be recorded twice), `write_order_cell`. All writes are RAW, so a customer name starting with "=" stays text and never becomes a formula. The orders tab is created with its header row (bold, frozen) the first time an order is placed. An orders tab whose first row is not the expected header is refused before anything is written, since rows are written by column position. Extra columns after ours are allowed, so staff can add their own. A 403 on a write says to share the sheet as Editor, not Viewer.
+* `app/sheets/menu_rows.py`: `read_menu_sheet` also returns where each item's stock cell is (row and column as the sheet counts them), following the stock column wherever it is and skipping blank, bad and repeated rows the same way the menu does. `app/sheets/order_rows.py`: the orders tab layout and one order as a row.
+* Orders tab columns: order_id, placed_at, customer_phone, customer_name, items, item_ids, total, status. Example row from the live check below: `261219-YMFK`, `2026-12-19 15:27:30 PKT`, `+local1`, (blank), `1 x Raita`, `1 x SID-RAITA`, `80`, `confirmed`.
+* `app/session/store.py`: `stock_lock()`, one lock for the whole restaurant (`munshi:lock:stock` in Redis, an asyncio lock in memory), held up to 180 seconds and waited on up to 30. Two orders confirmed at the same moment take their stock one after the other, so both cannot read the same count and lose one change. The customer lock was raised from 120 to 180 seconds to cover a YES that waits for the stock lock.
+* `app/models/session.py`: `Session.quote`, the order exactly as last read back with the price of each line. A YES places the quote and nothing else, and only while the cart still matches it.
+* `app/agent/router.py`: a YES straight after a clean readback places the order. Before placing, the session is saved with the order taken out, so if the final save fails, a later YES cannot place the same order twice. Replies: placed orders get "Thank you, your order is confirmed!", the order number, the lines and the total. An order that changed since the readback is read back again with the reason (sold out, switched off, only N left, or "Chicken Biryani (Full) is now Rs 900 (it was Rs 850)"), and the next YES places the new readback. When nothing could be placed (sheet unreadable, stock lock or session store unavailable), the customer is told a team member will reply, the cart is kept, and the handoff note holds the order.
+* `scripts/ask.py`: confirmed orders are a dry run by default, printing the row and the stock cells it would write. `--place-orders` writes them.
+* New settings: `GOOGLE_SHEETS_ORDERS_TAB` (default `Orders`) and `RESTAURANT_TIMEZONE` (default `Asia/Karachi`, falls back to UTC with an error in the log if the name is unknown).
+
+Verified so far:
+* `pytest` passes, 430 tests in the VM (77 new: the order book's steps and every failure point, stock cell positions, the Google writes against fake tabs, the orders header check, the stock lock in both stores, quotes, price change notes, the confirmation reply, and the router's confirmation paths, including the real order book against a sheet kept in memory).
+* The router test where two customers confirm 3 of the last 4 Mutton Karahi (Full) at the same moment gives one placed order, one readback saying "only 1 left", stock 1, and one order row. Run again with the stock lock switched off, the same test fails, so it does catch a missing lock.
+* `python -m scripts.show_menu` read all 25 items through the new store.
+* `python -m scripts.ask --delay 5 "1 raita aur 2 roti" "yes"` (dry run) against the live sheet and `gemini-3.5-flash-lite`: read back Rs 130, then printed the order row and the stock writes for row 17 (Raita, 40 to 39) and row 16 (Roti, 100 to 98) in column F, which are the right cells in the sheet.
+* `python -m scripts.ask --place-orders --delay 5 "1 raita" "yes"` against the live sheet: created the `Orders` tab with its header, added order `261219-YMFK` with status `confirmed`, and Raita's stock in the Menu tab went from 40 to 39, checked by reading both tabs back with gspread. The YES took 6.1 seconds, including creating the tab. That test row (customer `+local1`) and the lower Raita stock were left in the development sheet.
+
+Still to do for this phase: with uvicorn and ngrok running, order on WhatsApp, reply YES, and check that the confirmation with an order number arrives, the stock of each item went down by the amount ordered in the Menu tab, and a new `confirmed` row is in the `Orders` tab.
+
+How to run it again: `python -m scripts.ask "1 raita" "yes"` for a dry run, or add `--place-orders` to write to the sheet.
+
+Deviations and notes:
+* `PHASES.md` lists the statuses pending and confirmed. Here `pending` means the bot has recorded the order but has not finished taking its stock, and `confirmed` means the stock is taken and the order is final. A row left `pending` is the signal that a person must check it. Staff can add statuses of their own afterwards: the bot never reads the status back.
+* The lock is a Redis lock taken by the router around `OrderBook.place`, not inside `app/sheets`, so `app/sheets` stays the only code that knows about Google Sheets and does not need to know about Redis. `OrderBook.place` documents that it must run under the stock lock.
+* Google Sheets has no transactions, so two things are only made unlikely, not impossible: staff inserting or deleting menu rows in the second between the fresh read and the stock write (the write would go to the wrong row), and staff editing a stock cell in that same second (their edit would be overwritten). PostgreSQL after version 1 removes both.
+* The total and every price come from the fresh read, and a YES is refused (read back again) if any price differs from the one quoted, so the customer always confirms the exact total that is recorded.
+* The order number is the restaurant's date plus 4 random letters, without 0, O, 1, I and L (for example `261219-K4QX`). It is not a running count, since that would need one more read of the orders tab per order.
+* The customer's phone is written with a leading "+", and their WhatsApp profile name is written when WhatsApp sends one.
+* Nothing tells the restaurant about a new order yet, except the orders tab and the log line "Order ... placed by ...". Phase 9 sends the notification.
 
 ## Phase 8: Voice note handling
 

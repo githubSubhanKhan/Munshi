@@ -4,7 +4,7 @@ from decimal import Decimal
 import pytest
 
 from app.sheets.errors import MenuError
-from app.sheets.menu_rows import COLUMNS, parse_menu_rows
+from app.sheets.menu_rows import COLUMNS, parse_menu_rows, read_menu_sheet
 
 HEADER = list(COLUMNS)
 
@@ -128,3 +128,25 @@ def test_menu_items_cannot_be_changed_in_place():
     [item] = parse_menu_rows([HEADER, row()])
     with pytest.raises(Exception):
         item.stock_quantity = 0
+
+
+# Where each item's stock is kept, for taking stock when an order is placed
+
+
+def test_stock_cell_is_the_items_row_and_the_stock_column():
+    sheet = read_menu_sheet([HEADER, row("BIR-H"), row("BIR-F")])
+    assert sheet.stock_cells == {"BIR-H": (2, 6), "BIR-F": (3, 6)}
+
+
+def test_stock_cell_follows_the_stock_column_wherever_it_is():
+    header = ["Stock Quantity", "Available", "Price", "Category", "Variant", "Name", "Item ID"]
+    sheet = read_menu_sheet([header, [5, True, 300, "BBQ", "", "Seekh Kabab", "BBQ-1"]])
+    assert sheet.stock_cells == {"BBQ-1": (2, 1)}
+
+
+def test_stock_cells_skip_blank_and_bad_rows_without_losing_count():
+    rows = [HEADER, row("BIR-H"), [], row("BAD", price="free"), row("BIR-F"), row("BIR-H", name="Second row with the same id")]
+    sheet = read_menu_sheet(rows)
+    assert [item.item_id for item in sheet.items] == ["BIR-H", "BIR-F"]
+    # The first row with an id is the one the menu shows, so it is the one whose stock changes.
+    assert sheet.stock_cells == {"BIR-H": (2, 6), "BIR-F": (5, 6)}

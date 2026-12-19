@@ -4,6 +4,8 @@ from enum import StrEnum
 
 from pydantic import BaseModel
 
+from app.models.order import QuotedLine
+
 # How many messages (customer and bot together) are kept, and how much of each.
 MAX_HISTORY_TURNS = 10
 MAX_TURN_CHARS = 500
@@ -39,6 +41,9 @@ class Session(BaseModel):
     phone: str
     cart: list[CartLine] = []
     stage: Stage = Stage.IDLE
+    # While awaiting confirmation: the order exactly as the bot read it back, with the prices it
+    # quoted. A YES places this, and nothing else.
+    quote: list[QuotedLine] = []
     # Oldest first.
     history: list[Turn] = []
 

@@ -2,12 +2,16 @@
 without WhatsApp. Uses the live menu sheet and the live model. Carts are kept in memory for the run,
 never in Redis, so the script does not touch the live bot's sessions.
 
+A confirmed order is checked against the live menu as the bot would check it, but nothing is
+written to the sheet unless --place-orders is given: the stock changes it would make are printed.
+
 Run from the project root:
     python -m scripts.ask                                    (the built in sample questions)
     python -m scripts.ask --orders                           (the built in sample orders, each on its own)
     python -m scripts.ask --conversation                     (the built in conversations, one cart each)
     python -m scripts.ask --delay 8                          (pause between messages, for the free tier rate limit)
     python -m scripts.ask "2 full biryani" "aur ek raita"    (your own messages, as one conversation)
+    python -m scripts.ask --place-orders "1 raita" "yes"     (really take the stock and record the order)
 """
 
 import argparse
@@ -15,6 +19,8 @@ import asyncio
 import logging
 import sys
 import time
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 from app.agent.router import IntentRouter
 from app.config import get_settings
@@ -24,7 +30,9 @@ from app.nlp.llm import GeminiLLM
 from app.nlp.menu_answers import MenuAnswerer
 from app.nlp.order_extractor import OrderExtractor
 from app.session.store import InMemorySessionStore
+from app.sheets.google_source import get_google_sheets_store
 from app.sheets.menu import get_menu_repository
+from app.sheets.orders import OrderBook, restaurant_timezone
 
 SAMPLES = [
     "what's on the menu",
@@ -69,7 +77,7 @@ CONVERSATIONS = [
         ("full wali", "adds Chicken Karahi Full, total Rs 4,550"),
         ("is lassi available?", "answers from the menu"),
         ("yes", "reads the order back first (the last message was not a readback), total Rs 4,550"),
-        ("haan confirm kar do", "confirmed, passed to the team with the order"),
+        ("haan confirm kar do", "confirmed with an order number and total Rs 4,550 (dry run: stock changes printed, not written)"),
     ],
     [
         ("2 half beef biryani", "2 Beef Biryani Half, total Rs 1,000"),
@@ -80,11 +88,37 @@ CONVERSATIONS = [
 ]
 
 
+class DryRunStore:
+    """Reads the live menu, but prints the writes an order would make instead of making them."""
+
+    def __init__(self, store) -> None:
+        self._store = store
+        self._rows_added = 0
+
+    def fetch_rows(self) -> list[list[Any]]:
+        return self._store.fetch_rows()
+
+    def write_menu_cells(self, values: Mapping[tuple[int, int], Any]) -> None:
+        for (row, column), value in values.items():
+            print(f"    DRY RUN: would set the menu cell at row {row}, column {column} to {value}")
+
+    def append_order_row(self, values: Sequence[Any]) -> int:
+        self._rows_added += 1
+        print(f"    DRY RUN: would add this row to the orders tab: {list(values)}")
+        return 1 + self._rows_added
+
+    def write_order_cell(self, row: int, column: int, value: Any) -> None:
+        print(f"    DRY RUN: would set the order's status to {value!r}")
+
+
 async def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--delay", type=float, default=0.0, help="seconds to wait between messages")
     parser.add_argument("--orders", action="store_true", help="send the built in sample orders, each on its own")
     parser.add_argument("--conversation", action="store_true", help="send the built in conversations")
+    parser.add_argument(
+        "--place-orders", action="store_true", help="really take the stock and record confirmed orders in the sheet"
+    )
     parser.add_argument("messages", nargs="*", help="send these messages, as one conversation")
     args = parser.parse_args()
     # Each conversation is a list of (message, expected), sent from one customer.
@@ -105,12 +139,18 @@ async def main() -> int:
     settings = get_settings()
     # More retries than the live bot uses, so a free tier rate limit slows the run instead of failing it.
     llm = GeminiLLM(settings.llm_api_key, settings.llm_model, settings.llm_timeout_seconds, retry_attempts=6)
+    store = get_google_sheets_store()
+    if not args.place_orders:
+        store = DryRunStore(store)
+        print("Dry run: confirmed orders are checked against the live menu, but nothing is written to the sheet.")
+    orders = OrderBook(store, get_menu_repository(), restaurant_timezone(settings.restaurant_timezone))
     router = IntentRouter(
         IntentClassifier(llm),
         get_menu_repository(),
         MenuAnswerer(llm, settings.restaurant_name),
         OrderExtractor(llm, settings.restaurant_name),
         InMemorySessionStore(settings.session_ttl_seconds),
+        orders,
         settings.restaurant_name,
     )
 

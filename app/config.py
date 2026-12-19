@@ -29,6 +29,10 @@ class Settings(BaseSettings):
     google_sheets_menu_tab: str = "Menu"
     # How long menu data read from the sheet is reused before the sheet is read again.
     menu_cache_seconds: float = 30.0
+    # Name of the tab confirmed orders are written to. Created by the app if the sheet has no such tab.
+    google_sheets_orders_tab: str = "Orders"
+    # Order times in the orders tab are written in this time zone.
+    restaurant_timezone: str = "Asia/Karachi"
 
     # Language model (Google Gemini), used only by app/nlp.
     llm_api_key: str = ""

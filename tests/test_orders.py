@@ -1,17 +1,24 @@
+from datetime import UTC, datetime
 from decimal import Decimal
 
 from app.agent.orders import (
     CHOOSE_PROMPT,
     CHOOSE_THEN_CONFIRM_PROMPT,
     CONFIRM_PROMPT,
+    CONFIRMED_INTRO,
     WHAT_TO_ORDER_PROMPT,
     apply_changes,
     cart_order,
+    confirmed_order_text,
     format_order_summary,
     order_one_line,
     order_reply_text,
+    price_change_notes,
+    quote_for,
+    quote_matches_cart,
+    quote_one_line,
 )
-from app.models.order import ExtractedLine, ExtractedLineStatus as S, ExtractedOrder, OrderAction as A
+from app.models.order import ExtractedLine, ExtractedLineStatus as S, ExtractedOrder, OrderAction as A, PlacedOrder, QuotedLine
 from app.models.session import CartLine
 from tests.menu_samples import MENU, item
 
@@ -258,4 +265,64 @@ def test_empty_order_without_a_question_asks_what_to_order():
 def test_order_on_one_line():
     assert order_one_line(cart_order(cart(BIR_CHK_F=2, SID_RAITA=1), MENU)) == (
         "2 x Chicken Biryani (Full), 1 x Raita, total Rs 1,780"
+    )
+
+
+# The quote a YES places, and the reply once an order is placed
+
+
+def quoted(item_id: str, quantity: int, price: str) -> QuotedLine:
+    return QuotedLine(item_id=item_id, quantity=quantity, unit_price=Decimal(price))
+
+
+def test_quote_holds_each_line_at_the_price_read_back():
+    assert quote_for(cart_order(cart(BIR_CHK_F=2, SID_RAITA=1), MENU)) == [
+        quoted("BIR-CHK-F", 2, "850"),
+        quoted("SID-RAITA", 1, "80"),
+    ]
+
+
+def test_quote_matches_the_same_cart_in_any_order():
+    quote = [quoted("BIR-CHK-F", 2, "850"), quoted("SID-RAITA", 1, "80")]
+    assert quote_matches_cart(quote, cart(SID_RAITA=1, BIR_CHK_F=2))
+
+
+def test_quote_does_not_match_a_changed_cart():
+    quote = [quoted("BIR-CHK-F", 2, "850")]
+    assert not quote_matches_cart(quote, cart(BIR_CHK_F=3))
+    assert not quote_matches_cart(quote, cart(BIR_CHK_F=2, SID_RAITA=1))
+    assert not quote_matches_cart([], [])
+
+
+def test_price_change_is_noted_with_the_old_and_new_price():
+    dearer = [item if item.item_id != "BIR-CHK-F" else item.model_copy(update={"price": Decimal("900")}) for item in MENU]
+    notes = price_change_notes([quoted("BIR-CHK-F", 2, "850"), quoted("SID-RAITA", 1, "80")], cart(BIR_CHK_F=2, SID_RAITA=1), dearer)
+    assert notes == ["• Chicken Biryani (Full) is now Rs 900 (it was Rs 850)."]
+
+
+def test_no_price_notes_when_prices_are_unchanged_or_nothing_was_quoted():
+    assert price_change_notes([quoted("BIR-CHK-F", 2, "850")], cart(BIR_CHK_F=2), MENU) == []
+    assert price_change_notes([], cart(BIR_CHK_F=2), MENU) == []
+
+
+def test_quote_on_one_line_for_handoff_notes():
+    assert quote_one_line([quoted("BIR-CHK-F", 2, "850"), quoted("SID-RAITA", 1, "80")]) == (
+        "2 x BIR-CHK-F, 1 x SID-RAITA, total Rs 1,780"
+    )
+
+
+def test_confirmed_order_gives_the_order_number_and_the_whole_order():
+    placed = PlacedOrder(
+        order_id="261219-K4QX",
+        placed_at=datetime(2026, 12, 19, 9, 5, tzinfo=UTC),
+        customer_phone="923001234567",
+        order=cart_order(cart(BIR_CHK_F=2, SID_RAITA=1), MENU),
+    )
+    assert confirmed_order_text(placed) == (
+        f"{CONFIRMED_INTRO}\n"
+        "Order number: *261219-K4QX*\n"
+        "\n"
+        "• 2 x Chicken Biryani (Full): Rs 1,700\n"
+        "• 1 x Raita: Rs 80\n"
+        "*Total: Rs 1,780*"
     )

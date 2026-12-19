@@ -1,20 +1,37 @@
 import asyncio
 import logging
+from datetime import UTC, datetime
+from decimal import Decimal
 
 import pytest
 
 from app.agent import router as router_module
+from app.agent.orders import CONFIRMED_INTRO
 from app.agent.router import IntentRouter
 from app.models.answer import MenuAnswer, MenuAnswerOutcome
 from app.models.intent import Confidence, Intent, IntentResult
 from app.models.message import IncomingMessage
-from app.models.order import ExtractedLine, ExtractedLineStatus, ExtractedOrder, OrderAction
+from app.models.order import (
+    ExtractedLine,
+    ExtractedLineStatus,
+    ExtractedOrder,
+    Order,
+    OrderAction,
+    OrderLine,
+    PlacedOrder,
+    PlaceOutcome,
+    PlaceResult,
+    QuotedLine,
+)
 from app.models.session import CartLine, Session, Speaker, Stage
 from app.nlp.menu_answers import MenuAnswerer
 from app.nlp.order_extractor import OrderExtractor
 from app.session.store import InMemorySessionStore, SessionError
 from app.sheets.errors import MenuError
+from app.sheets.menu import MenuRepository
+from app.sheets.orders import OrderBook
 from tests.menu_samples import MALAI_BOTI, MENU
+from tests.sheet_fakes import FakeStorage, menu_rows
 
 PHONE = "923001234567"
 
@@ -84,6 +101,39 @@ class FakeExtractor:
         return self.orders.pop(0) if len(self.orders) > 1 else self.orders[0]
 
 
+class FakeOrderBook:
+    """Returns the given results in turn (the last one repeats). Without results, places every order,
+    priced from the quote. Records what it was asked to place."""
+
+    def __init__(self, *results: PlaceResult) -> None:
+        self.results = list(results)
+        self.calls: list[tuple[list[QuotedLine], str, str | None]] = []
+        # The customer's stored session at the moment the order was placed.
+        self.stored_sessions: list[Session] = []
+        self.sessions: InMemorySessionStore | None = None
+
+    async def place(self, quote, customer_phone, customer_name=None):
+        self.calls.append((list(quote), customer_phone, customer_name))
+        if self.sessions is not None:
+            self.stored_sessions.append(await self.sessions.load(customer_phone))
+        if self.results:
+            return self.results.pop(0) if len(self.results) > 1 else self.results[0]
+        return placed_result(quote, customer_phone, customer_name)
+
+
+def placed_result(quote, customer_phone=PHONE, customer_name=None, problem=None) -> PlaceResult:
+    by_id = {item.item_id: item for item in MENU}
+    lines = tuple(OrderLine(item=by_id[line.item_id].model_copy(update={"price": line.unit_price}), quantity=line.quantity) for line in quote)
+    placed = PlacedOrder(
+        order_id="261219-TEST",
+        placed_at=datetime(2026, 12, 19, 9, 5, tzinfo=UTC),
+        customer_phone=customer_phone,
+        customer_name=customer_name,
+        order=Order(lines=lines),
+    )
+    return PlaceResult(outcome=PlaceOutcome.PLACED, order=placed, problem=problem)
+
+
 class BrokenStore(InMemorySessionStore):
     """Fails like Redis that is not running, at the given step."""
 
@@ -96,37 +146,45 @@ class BrokenStore(InMemorySessionStore):
             raise SessionError("Redis error (ConnectionError): Connection refused")
         return super().lock(phone)
 
+    def stock_lock(self):
+        if self.fail_on == "stock_lock":
+            raise SessionError("Waited 30 seconds for another order to finish taking its stock")
+        return super().stock_lock()
+
     async def save(self, session):
         if self.fail_on == "save":
             raise SessionError("Redis error (ConnectionError): Connection refused")
         await super().save(session)
 
 
-def message(text: str | None = "hello", message_type: str = "text") -> IncomingMessage:
-    return IncomingMessage(message_id="wamid.R1", sender=PHONE, message_type=message_type, text=text, timestamp=1763700000)
+def message(text: str | None = "hello", message_type: str = "text", sender: str = PHONE, sender_name: str | None = None) -> IncomingMessage:
+    return IncomingMessage(
+        message_id="wamid.R1", sender=sender, sender_name=sender_name, message_type=message_type, text=text, timestamp=1763700000
+    )
 
 
-def make_router(classifier=None, menu=None, answerer=None, extractor=None, sessions=None, restaurant_name: str = ""):
+def make_router(classifier=None, menu=None, answerer=None, extractor=None, sessions=None, restaurant_name: str = "", orders=None):
     return IntentRouter(
         classifier or FakeClassifier(),
         menu or FakeMenu(),
         answerer or FakeAnswerer(),
         extractor or FakeExtractor(),
         sessions if sessions is not None else InMemorySessionStore(ttl_seconds=60),
+        orders or FakeOrderBook(),
         restaurant_name,
     )
 
 
-def reply_to(msg, classifier=None, menu=None, answerer=None, extractor=None, sessions=None, restaurant_name: str = ""):
-    router = make_router(classifier, menu, answerer, extractor, sessions, restaurant_name)
+def reply_to(msg, classifier=None, menu=None, answerer=None, extractor=None, sessions=None, restaurant_name: str = "", orders=None):
+    router = make_router(classifier, menu, answerer, extractor, sessions, restaurant_name, orders)
     return asyncio.run(router.reply_to(msg))
 
 
-def chat(router: IntentRouter, *texts: str):
+def chat(router: IntentRouter, *texts: str, sender_name: str | None = None):
     """Send several messages from the same customer, one after the other, and return the replies."""
 
     async def main():
-        return [await router.reply_to(message(text)) for text in texts]
+        return [await router.reply_to(message(text, sender_name=sender_name)) for text in texts]
 
     return asyncio.run(main())
 
@@ -449,79 +507,235 @@ def test_cancel_without_an_order():
     assert reply.text == router_module.NO_ORDER_REPLY
 
 
-# Confirming
+# Confirming: a YES places the order read back
 
 
-def test_yes_straight_after_the_readback_confirms_and_clears_the_cart(caplog):
-    sessions = InMemorySessionStore(ttl_seconds=60)
-    router = make_router(classifier=FakeClassifier(Intent.ORDER_INTENT, Intent.ORDER_CONFIRMATION), sessions=sessions)
-    with caplog.at_level(logging.INFO, logger="app.agent.router"):
-        _, confirmed = chat(router, "2 full chicken biryani", "haan confirm")
-    assert confirmed.text == router_module.ORDER_CONFIRMED_REPLY
-    assert "2 x Chicken Biryani (Full), total Rs 1,700" in confirmed.handoff_reason
-    assert f"Order confirmed by {PHONE}" in caplog.text
-    assert stored(sessions).cart == []
-    assert stored(sessions).stage is Stage.IDLE
+def ordered_then(*intents: Intent, extractor=None, **kwargs):
+    """A router whose customer orders 2 full chicken biryani, then sends messages with these intents."""
+    return make_router(classifier=FakeClassifier(Intent.ORDER_INTENT, *intents), extractor=extractor, **kwargs)
 
 
-def test_yes_after_another_message_reads_the_order_back_before_confirming():
-    sessions = InMemorySessionStore(ttl_seconds=60)
-    router = make_router(
-        classifier=FakeClassifier(Intent.ORDER_INTENT, Intent.PRICE_QUERY, Intent.ORDER_CONFIRMATION, Intent.ORDER_CONFIRMATION),
-        sessions=sessions,
+def test_yes_straight_after_the_readback_places_the_order():
+    sessions, orders = InMemorySessionStore(ttl_seconds=60), FakeOrderBook()
+    router = ordered_then(Intent.ORDER_CONFIRMATION, sessions=sessions, orders=orders)
+    _, confirmed = chat(router, "2 full chicken biryani", "haan confirm", sender_name="Test Customer")
+    assert confirmed.text == (
+        f"{CONFIRMED_INTRO}\nOrder number: *261219-TEST*\n\n• 2 x Chicken Biryani (Full): Rs 1,700\n*Total: Rs 1,700*"
     )
+    assert not confirmed.needs_handoff
+    assert orders.calls == [([QuotedLine(item_id="BIR-CHK-F", quantity=2, unit_price=Decimal("850"))], PHONE, "Test Customer")]
+    session = stored(sessions)
+    assert session.cart == []
+    assert session.stage is Stage.IDLE
+    assert session.quote == []
+
+
+def test_readback_stores_the_quote_a_yes_will_place():
+    sessions = InMemorySessionStore(ttl_seconds=60)
+    chat(make_router(classifier=FakeClassifier(Intent.ORDER_INTENT), sessions=sessions), "2 full chicken biryani")
+    session = stored(sessions)
+    assert session.stage is Stage.AWAITING_CONFIRMATION
+    assert session.quote == [QuotedLine(item_id="BIR-CHK-F", quantity=2, unit_price=Decimal("850"))]
+
+
+def test_order_is_taken_out_of_the_stored_session_before_it_is_placed():
+    # If saving failed after the order was placed, a later YES must not find it still waiting.
+    sessions, orders = InMemorySessionStore(ttl_seconds=60), FakeOrderBook()
+    orders.sessions = sessions
+    chat(ordered_then(Intent.ORDER_CONFIRMATION, sessions=sessions, orders=orders), "2 full chicken biryani", "yes")
+    [during] = orders.stored_sessions
+    assert during.cart == []
+    assert during.quote == []
+    assert during.stage is Stage.IDLE
+
+
+def test_yes_after_another_message_reads_the_order_back_before_placing_it():
+    orders = FakeOrderBook()
+    router = ordered_then(Intent.PRICE_QUERY, Intent.ORDER_CONFIRMATION, Intent.ORDER_CONFIRMATION, orders=orders)
     _, _, first_yes, second_yes = chat(router, "2 full chicken biryani", "raita kitne ka hai?", "yes", "yes")
     assert first_yes.text.startswith(router_module.CHECK_BEFORE_CONFIRMING)
     assert "*Total: Rs 1,700*" in first_yes.text
     assert not first_yes.needs_handoff
-    assert second_yes.text == router_module.ORDER_CONFIRMED_REPLY
+    assert second_yes.text.startswith(CONFIRMED_INTRO)
+    assert len(orders.calls) == 1
 
 
 def test_yes_while_a_question_is_open_reads_the_order_back_instead():
     biryani = ExtractedLine(
         customer_words="biryani", quantity=1, status=ExtractedLineStatus.AMBIGUOUS, option_ids=("BIR-CHK-H", "BIR-CHK-F")
     )
-    router = make_router(
-        classifier=FakeClassifier(Intent.ORDER_INTENT, Intent.ORDER_CONFIRMATION),
-        extractor=FakeExtractor(order(biryani, matched("SID-RAITA"))),
-    )
+    orders = FakeOrderBook()
+    router = ordered_then(Intent.ORDER_CONFIRMATION, extractor=FakeExtractor(order(biryani, matched("SID-RAITA"))), orders=orders)
     _, yes = chat(router, "biryani aur raita", "yes")
     assert yes.text.startswith(router_module.CHECK_BEFORE_CONFIRMING)
     assert not yes.needs_handoff
+    assert orders.calls == []
 
 
-def test_yes_after_a_readback_with_notes_but_no_question_confirms():
+def test_yes_after_a_readback_with_notes_but_no_question_places_the_order():
     pizza = ExtractedLine(customer_words="pizza", quantity=1, status=ExtractedLineStatus.NOT_ON_MENU)
-    router = make_router(
-        classifier=FakeClassifier(Intent.ORDER_INTENT, Intent.ORDER_CONFIRMATION),
-        extractor=FakeExtractor(order(pizza, matched("BBQ-TIKKA", 2))),
-    )
+    orders = FakeOrderBook()
+    router = ordered_then(Intent.ORDER_CONFIRMATION, extractor=FakeExtractor(order(pizza, matched("BBQ-TIKKA", 2))), orders=orders)
     _, yes = chat(router, "1 pizza aur 2 tikka", "yes")
-    assert yes.text == router_module.ORDER_CONFIRMED_REPLY
+    assert yes.text.startswith(CONFIRMED_INTRO)
+    assert orders.calls[0][0] == [QuotedLine(item_id="BBQ-TIKKA", quantity=2, unit_price=Decimal("450"))]
 
 
 def test_yes_without_an_order():
-    reply = reply_to(message("yes"), classifier=FakeClassifier(Intent.ORDER_CONFIRMATION))
+    orders = FakeOrderBook()
+    reply = reply_to(message("yes"), classifier=FakeClassifier(Intent.ORDER_CONFIRMATION), orders=orders)
     assert reply.text == router_module.NO_ORDER_REPLY
     assert not reply.needs_handoff
+    assert orders.calls == []
 
 
-def test_item_switched_off_before_the_yes_is_read_back_not_confirmed():
+def test_order_changed_since_the_readback_is_read_back_again_not_placed():
     sessions = InMemorySessionStore(ttl_seconds=60)
-    menu = FakeMenu()
-    router = make_router(
-        classifier=FakeClassifier(Intent.ORDER_INTENT, Intent.ORDER_CONFIRMATION),
+    tikka_off = [item if item.item_id != "BBQ-TIKKA" else item.model_copy(update={"available": False}) for item in MENU]
+    orders = FakeOrderBook(PlaceResult(outcome=PlaceOutcome.MENU_CHANGED, menu=tuple(tikka_off)))
+    router = ordered_then(
+        Intent.ORDER_CONFIRMATION,
         extractor=FakeExtractor(order(matched("BIR-CHK-F", 2), matched("BBQ-TIKKA"))),
-        menu=menu,
         sessions=sessions,
+        orders=orders,
     )
-    chat(router, "2 full chicken biryani aur tikka")
-    menu.items = [item if item.item_id != "BBQ-TIKKA" else item.model_copy(update={"available": False}) for item in MENU]
-    (yes,) = chat(router, "yes")
+    _, yes = chat(router, "2 full chicken biryani aur tikka", "yes")
+    assert yes.text.startswith(router_module.CHECK_BEFORE_CONFIRMING)
     assert "Chicken Tikka is no longer available, so I took it out of your order." in yes.text
     assert "*Total: Rs 1,700*" in yes.text
     assert not yes.needs_handoff
-    assert stored(sessions).stage is Stage.AWAITING_CONFIRMATION
+    session = stored(sessions)
+    assert session.cart == [CartLine(item_id="BIR-CHK-F", quantity=2)]
+    assert session.stage is Stage.AWAITING_CONFIRMATION
+    assert session.quote == [QuotedLine(item_id="BIR-CHK-F", quantity=2, unit_price=Decimal("850"))]
+
+
+def test_new_price_is_read_back_and_the_next_yes_places_it_at_that_price():
+    sessions = InMemorySessionStore(ttl_seconds=60)
+    dearer = [item if item.item_id != "BIR-CHK-F" else item.model_copy(update={"price": Decimal("900")}) for item in MENU]
+    orders = FakeOrderBook(PlaceResult(outcome=PlaceOutcome.MENU_CHANGED, menu=tuple(dearer)))
+    router = ordered_then(Intent.ORDER_CONFIRMATION, sessions=sessions, orders=orders)
+    _, first_yes = chat(router, "2 full chicken biryani", "yes")
+    assert "• Chicken Biryani (Full) is now Rs 900 (it was Rs 850)." in first_yes.text
+    assert "*Total: Rs 1,800*" in first_yes.text
+    orders.results = []
+    (second_yes,) = chat(router, "yes")
+    assert second_yes.text.startswith(CONFIRMED_INTRO)
+    assert orders.calls[1][0] == [QuotedLine(item_id="BIR-CHK-F", quantity=2, unit_price=Decimal("900"))]
+
+
+def test_order_that_could_not_be_placed_goes_to_a_person_and_keeps_the_cart(caplog):
+    sessions = InMemorySessionStore(ttl_seconds=60)
+    failed = PlaceResult(outcome=PlaceOutcome.FAILED, problem="The menu could not be read, so nothing was written: timeout")
+    orders = FakeOrderBook(failed)
+    router = ordered_then(Intent.ORDER_CONFIRMATION, Intent.ORDER_CONFIRMATION, sessions=sessions, orders=orders)
+    with caplog.at_level(logging.ERROR, logger="app.agent.router"):
+        _, yes, again = chat(router, "2 full chicken biryani", "yes", "yes")
+    assert yes.text == router_module.ORDER_NOT_PLACED_REPLY
+    assert "nothing was written" in yes.handoff_reason
+    assert "nothing was written" in caplog.text
+    # A second YES is not taken as placing it: the order is read back first.
+    assert again.text.startswith(router_module.CHECK_BEFORE_CONFIRMING)
+    assert len(orders.calls) == 1
+    assert stored(sessions).cart == [CartLine(item_id="BIR-CHK-F", quantity=2)]
+
+
+def test_order_left_for_a_person_to_check_clears_the_cart():
+    sessions = InMemorySessionStore(ttl_seconds=60)
+    problem = "Order 261219-TEST is recorded as pending in row 2 of the orders tab, but taking its stock failed"
+    orders = FakeOrderBook(PlaceResult(outcome=PlaceOutcome.NEEDS_CHECK, problem=problem))
+    _, yes = chat(ordered_then(Intent.ORDER_CONFIRMATION, sessions=sessions, orders=orders), "2 full chicken biryani", "yes")
+    assert yes.text == router_module.ORDER_PASSED_TO_TEAM_REPLY
+    assert yes.handoff_reason == problem
+    assert stored(sessions).cart == []
+
+
+def test_placed_order_with_a_status_problem_is_confirmed_and_flagged():
+    quote = [QuotedLine(item_id="BIR-CHK-F", quantity=2, unit_price=Decimal("850"))]
+    orders = FakeOrderBook(placed_result(quote, problem="its status in row 2 of the orders tab is still pending"))
+    _, yes = chat(ordered_then(Intent.ORDER_CONFIRMATION, orders=orders), "2 full chicken biryani", "yes")
+    assert yes.text.startswith(CONFIRMED_INTRO)
+    assert "still pending" in yes.handoff_reason
+
+
+def test_stock_lock_unavailable_places_nothing_and_keeps_the_cart():
+    sessions, orders = BrokenStore("stock_lock"), FakeOrderBook()
+    _, yes = chat(ordered_then(Intent.ORDER_CONFIRMATION, sessions=sessions, orders=orders), "2 full chicken biryani", "yes")
+    assert yes.text == router_module.ORDER_NOT_PLACED_REPLY
+    assert "no stock was taken" in yes.handoff_reason
+    assert "2 x BIR-CHK-F, total Rs 1,700" in yes.handoff_reason
+    assert orders.calls == []
+    assert stored(sessions).cart == [CartLine(item_id="BIR-CHK-F", quantity=2)]
+
+
+class SecondSaveFails(InMemorySessionStore):
+    """Saves the first message's session, then fails on the save made just before an order is placed."""
+
+    def __init__(self) -> None:
+        super().__init__(ttl_seconds=60)
+        self.saves = 0
+
+    async def save(self, session):
+        self.saves += 1
+        if self.saves == 2:
+            raise SessionError("Redis error (ConnectionError): Connection refused")
+        await super().save(session)
+
+
+def test_session_that_cannot_be_saved_before_placing_places_nothing():
+    sessions, orders = SecondSaveFails(), FakeOrderBook()
+    _, yes = chat(ordered_then(Intent.ORDER_CONFIRMATION, sessions=sessions, orders=orders), "2 full chicken biryani", "yes")
+    assert yes.text == router_module.ORDER_NOT_PLACED_REPLY
+    assert yes.needs_handoff
+    assert orders.calls == []
+    assert stored(sessions).cart == [CartLine(item_id="BIR-CHK-F", quantity=2)]
+
+
+# Confirming with the real order book, against a sheet kept in memory
+
+
+def real_order_book(storage: FakeStorage) -> tuple[OrderBook, MenuRepository]:
+    menu = MenuRepository(storage.fetch_rows, cache_seconds=30)
+    return OrderBook(storage, menu, UTC, make_order_id=lambda local_time: "261219-REAL"), menu
+
+
+def test_confirmed_order_takes_the_stock_and_is_recorded():
+    storage = FakeStorage(menu_rows(MENU))
+    orders, menu = real_order_book(storage)
+    router = ordered_then(Intent.ORDER_CONFIRMATION, menu=menu, orders=orders)
+    _, yes = chat(router, "2 full chicken biryani", "yes", sender_name="Test Customer")
+    assert yes.text.startswith(f"{CONFIRMED_INTRO}\nOrder number: *261219-REAL*")
+    assert storage.stock("BIR-CHK-F") == 13
+    [_, row] = storage.orders
+    assert row[0] == "261219-REAL"
+    assert row[2:] == ["+923001234567", "Test Customer", "2 x Chicken Biryani (Full)", "2 x BIR-CHK-F", 1700, "confirmed"]
+
+
+def test_two_customers_confirming_at_once_cannot_both_take_the_last_stock():
+    # 4 Mutton Karahi (Full) left, and two customers each confirm 3 at the same moment.
+    storage = FakeStorage(menu_rows(MENU), read_delay=0.05)
+    orders, menu = real_order_book(storage)
+    router = make_router(
+        classifier=FakeClassifier(Intent.ORDER_INTENT, Intent.ORDER_INTENT, Intent.ORDER_CONFIRMATION),
+        extractor=FakeExtractor(order(matched("KAR-MUT-F", 3))),
+        menu=menu,
+        orders=orders,
+    )
+    first, second = "923001111111", "923002222222"
+
+    async def main():
+        await router.reply_to(message("3 full mutton karahi", sender=first))
+        await router.reply_to(message("3 full mutton karahi", sender=second))
+        return await asyncio.gather(router.reply_to(message("yes", sender=first)), router.reply_to(message("yes", sender=second)))
+
+    replies = asyncio.run(main())
+    placed = [reply for reply in replies if reply.text.startswith(CONFIRMED_INTRO)]
+    read_back = [reply for reply in replies if reply.text.startswith(router_module.CHECK_BEFORE_CONFIRMING)]
+    assert len(placed) == 1
+    assert len(read_back) == 1
+    assert "Mutton Karahi (Full): only 1 left, so I took it out of your order." in read_back[0].text
+    assert storage.stock("KAR-MUT-F") == 1
+    assert len(storage.orders) == 2
 
 
 # When the session store is down

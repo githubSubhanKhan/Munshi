@@ -1,9 +1,11 @@
 import asyncio
+from decimal import Decimal
 
 import fakeredis
 import pytest
 from redis.exceptions import ConnectionError as RedisConnectionError
 
+from app.models.order import QuotedLine
 from app.models.session import MAX_HISTORY_TURNS, MAX_TURN_CHARS, CartLine, Session, Speaker, Stage
 from app.session.store import InMemorySessionStore, RedisSessionStore, SessionError
 
@@ -194,3 +196,84 @@ def test_long_message_is_cut_in_the_history():
     session.remember(Speaker.BOT, "x" * (MAX_TURN_CHARS * 3))
     assert len(session.history[0].text) == MAX_TURN_CHARS
     assert session.history[0].text.endswith("...")
+
+
+# The stock lock: one order takes its stock at a time, across all customers
+
+
+def test_stock_lock_lets_one_order_through_at_a_time(store):
+    order: list[str] = []
+
+    async def place(name: str):
+        async with store.stock_lock():
+            order.append(f"{name} start")
+            await asyncio.sleep(0.05)
+            order.append(f"{name} end")
+
+    async def main():
+        await asyncio.gather(place("first"), place("second"))
+
+    run(main())
+    assert order in (
+        ["first start", "first end", "second start", "second end"],
+        ["second start", "second end", "first start", "first end"],
+    )
+
+
+def test_stock_lock_is_separate_from_customer_locks(store):
+    async def main():
+        async with store.lock("923001"):
+            async with store.stock_lock():
+                return True
+
+    assert run(main())
+
+
+def test_redis_stock_lock_is_released_after_use(redis_client):
+    store = RedisSessionStore(redis_client, ttl_seconds=7200)
+
+    async def main():
+        async with store.stock_lock():
+            assert await redis_client.exists("munshi:lock:stock")
+        assert not await redis_client.exists("munshi:lock:stock")
+
+    run(main())
+
+
+def test_redis_down_while_taking_the_stock_lock_raises_session_error():
+    store = RedisSessionStore(BrokenRedis(), ttl_seconds=7200)
+
+    async def main():
+        async with store.stock_lock():
+            pass
+
+    with pytest.raises(SessionError, match="REDIS_URL"):
+        run(main())
+
+
+def test_waiting_too_long_for_the_stock_lock_raises_session_error(redis_client, monkeypatch):
+    monkeypatch.setattr("app.session.store.STOCK_LOCK_WAIT_SECONDS", 0.1)
+    store = RedisSessionStore(redis_client, ttl_seconds=7200)
+
+    async def main():
+        async with store.stock_lock():
+            async with store.stock_lock():
+                pass
+
+    with pytest.raises(SessionError, match="another order to finish taking its stock"):
+        run(main())
+
+
+def test_session_with_a_quote_loads_back_the_same(store):
+    session = sample_session()
+    session.quote = [QuotedLine(item_id="BIR-CHK-F", quantity=2, unit_price=Decimal("850"))]
+    run(store.save(session))
+    assert run(store.load("923001234567")).quote == session.quote
+
+
+def test_session_saved_before_quotes_existed_still_loads(redis_client):
+    old = '{"phone": "923001234567", "cart": [{"item_id": "BIR-CHK-F", "quantity": 2}], "stage": "awaiting_confirmation", "history": []}'
+    run(redis_client.set("munshi:session:923001234567", old))
+    session = run(RedisSessionStore(redis_client, ttl_seconds=7200).load("923001234567"))
+    assert session.cart == [CartLine(item_id="BIR-CHK-F", quantity=2)]
+    assert session.quote == []

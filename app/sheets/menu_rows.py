@@ -4,6 +4,7 @@ Works on plain cell values only, so it is tested without any network access.
 """
 
 import logging
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -23,6 +24,15 @@ class RowError(ValueError):
     """A row that cannot become a MenuItem. The message names the cell that is wrong."""
 
 
+@dataclass(frozen=True)
+class MenuSheet:
+    """The menu as read from the tab, and where each item's stock is kept, so an order can change it."""
+
+    items: list[MenuItem]
+    # item_id: (row, column) of the item's stock_quantity cell, both counted from 1 as the sheet does.
+    stock_cells: dict[str, tuple[int, int]]
+
+
 def parse_menu_rows(rows: list[list[Any]]) -> list[MenuItem]:
     """Read the menu from the tab's cells: a header row, then one row per sellable variant.
 
@@ -30,16 +40,23 @@ def parse_menu_rows(rows: list[list[Any]]) -> list[MenuItem]:
     any order. Blank rows are ignored. A row with a bad cell is logged and skipped instead of
     failing the whole menu, so one typo by restaurant staff does not take every item offline.
     """
+    return read_menu_sheet(rows).items
+
+
+def read_menu_sheet(rows: list[list[Any]]) -> MenuSheet:
+    """The same as parse_menu_rows, plus the cell holding each item's stock."""
     if not rows:
         raise MenuError("The menu tab is empty. Its first row must hold the headers: " + ", ".join(COLUMNS))
-    header = [_column_key(cell) for cell in rows[0]]
+    header = [column_key(cell) for cell in rows[0]]
     missing = [column for column in COLUMNS if column not in header]
     if missing:
         found = ", ".join(str(cell).strip() for cell in rows[0] if str(cell).strip()) or "none"
         raise MenuError(f"The menu tab is missing the column(s) {', '.join(missing)}. Headers found: {found}.")
     positions = {column: header.index(column) for column in COLUMNS}
+    stock_column = positions["stock_quantity"] + 1
 
     items: list[MenuItem] = []
+    stock_cells: dict[str, tuple[int, int]] = {}
     seen_ids: set[str] = set()
     # Row numbers as the sheet shows them: the header is row 1.
     for row_number, row in enumerate(rows[1:], start=2):
@@ -57,7 +74,8 @@ def parse_menu_rows(rows: list[list[Any]]) -> list[MenuItem]:
             continue
         seen_ids.add(item.item_id)
         items.append(item)
-    return items
+        stock_cells[item.item_id] = (row_number, stock_column)
+    return MenuSheet(items=items, stock_cells=stock_cells)
 
 
 def _parse_row(cells: dict[str, Any]) -> MenuItem:
@@ -78,7 +96,7 @@ def _parse_row(cells: dict[str, Any]) -> MenuItem:
     )
 
 
-def _column_key(header: Any) -> str:
+def column_key(header: Any) -> str:
     """'Stock Quantity', 'stock-quantity' and 'stock_quantity' all become stock_quantity."""
     return "_".join(str(header).strip().lower().replace("-", " ").replace("_", " ").split())
 

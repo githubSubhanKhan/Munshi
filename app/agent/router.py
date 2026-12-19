@@ -6,8 +6,9 @@ recent messages, so follow ups work: "aur ek raita", "biryani 3 kar do", "raita 
 
 Menu, price and stock questions are answered from the live menu. Orders and changes to them update
 the cart, and every change is answered with the whole order read back with a total. A YES counts
-only straight after such a readback. Confirming does not touch stock until Phase 7, so for now a
-confirmed order is passed to a person, as is anything the bot cannot handle or did not understand.
+only straight after such a readback, and places exactly the order read back: its stock is taken
+from the menu and it is recorded in the orders tab (app/sheets/orders.py). Anything the bot cannot
+handle or did not understand is passed to a person.
 """
 
 import logging
@@ -16,13 +17,23 @@ from collections.abc import Sequence
 from functools import lru_cache
 
 from app.agent.menu_text import format_full_menu, format_item_lines
-from app.agent.orders import apply_changes, cart_order, order_one_line, order_reply_text
+from app.agent.orders import (
+    apply_changes,
+    cart_order,
+    confirmed_order_text,
+    order_one_line,
+    order_reply_text,
+    price_change_notes,
+    quote_for,
+    quote_matches_cart,
+    quote_one_line,
+)
 from app.config import get_settings
 from app.models.answer import MenuAnswerOutcome
 from app.models.intent import Intent
 from app.models.menu import MenuItem
 from app.models.message import IncomingMessage
-from app.models.order import ExtractedOrder
+from app.models.order import ExtractedOrder, PlaceOutcome, QuotedLine
 from app.models.reply import Reply
 from app.models.session import Session, Speaker, Stage, Turn
 from app.nlp.intent_classifier import IntentClassifier, get_intent_classifier
@@ -31,6 +42,7 @@ from app.nlp.order_extractor import OrderExtractor, get_order_extractor
 from app.session.store import SessionError, SessionStore, get_session_store
 from app.sheets.errors import MenuError
 from app.sheets.menu import MenuRepository, get_menu_repository
+from app.sheets.orders import OrderBook, get_order_book
 
 logger = logging.getLogger(__name__)
 
@@ -46,8 +58,9 @@ ORDERING_UNAVAILABLE_REPLY = f"Sorry, I cannot take orders right now. {TEAM_WILL
 ORDER_CANCELLED_REPLY = "Your order has been cancelled. Let me know if you would like anything else."
 NO_ORDER_REPLY = "You do not have an order in progress. What would you like to order?"
 CHECK_BEFORE_CONFIRMING = "Please check your order before confirming."
-# Confirming does not touch stock until Phase 7, so for now a person takes the confirmed order.
-ORDER_CONFIRMED_REPLY = f"Thank you! I have passed your order to our team to confirm. {TEAM_WILL_REPLY}"
+ORDER_NOT_PLACED_REPLY = f"Sorry, I could not place your order just now. {TEAM_WILL_REPLY}"
+# The order is recorded, but a person has to check its stock before it is final.
+ORDER_PASSED_TO_TEAM_REPLY = f"Thank you! I have passed your order to our team to confirm. {TEAM_WILL_REPLY}"
 SMALL_TALK_REPLY = "Happy to help! You can ask me for the menu, prices, or what is available today."
 COMPLAINT_REPLY = f"I am sorry to hear that. I have passed your message to our team. {TEAM_WILL_REPLY}"
 PASSED_TO_TEAM_REPLY = f"I cannot answer that one myself, so I have passed it to our team. {TEAM_WILL_REPLY}"
@@ -68,6 +81,7 @@ class IntentRouter:
         answerer: MenuAnswerer,
         extractor: OrderExtractor,
         sessions: SessionStore,
+        orders: OrderBook,
         restaurant_name: str = "",
     ) -> None:
         self._classifier = classifier
@@ -75,6 +89,7 @@ class IntentRouter:
         self._answerer = answerer
         self._extractor = extractor
         self._sessions = sessions
+        self._orders = orders
         self._restaurant_name = restaurant_name
 
     async def reply_to(self, message: IncomingMessage) -> Reply:
@@ -105,11 +120,14 @@ class IntentRouter:
 
     async def _route(self, message: IncomingMessage, session: Session | None) -> Reply:
         """The reply to the message. session is None when the session store cannot be reached."""
-        awaiting_confirmation = False
+        # The order a YES in this message would place: the one the bot's last message read back, if it did.
+        quote: list[QuotedLine] = []
         if session is not None:
-            awaiting_confirmation = session.stage is Stage.AWAITING_CONFIRMATION and bool(session.cart)
+            if session.stage is Stage.AWAITING_CONFIRMATION and quote_matches_cart(session.quote, session.cart):
+                quote = list(session.quote)
             # Stays awaiting confirmation only if this reply reads the order back again.
             session.stage = Stage.ORDERING if session.cart else Stage.IDLE
+            session.quote = []
 
         text = (message.text or "").strip()
         if message.message_type != "text" or not text:
@@ -133,7 +151,7 @@ class IntentRouter:
                     handoff_reason="The session store is unavailable, so the bot cannot keep track of an order",
                 )
             if intent is Intent.ORDER_CONFIRMATION:
-                return await self._confirm(session, awaiting_confirmation)
+                return await self._confirm(session, quote, message.sender_name)
             return await self._update_order(text, session)
         if intent is Intent.SMALL_TALK:
             return Reply(text=SMALL_TALK_REPLY)
@@ -169,28 +187,60 @@ class IntentRouter:
             return Reply(text=ORDER_CANCELLED_REPLY if had_order else NO_ORDER_REPLY)
         return self._read_back(session, menu, update.issues, update.open_question)
 
-    async def _confirm(self, session: Session, awaiting_confirmation: bool) -> Reply:
-        """A YES confirms the order only if the bot's last message read this exact order back."""
+    async def _confirm(self, session: Session, quote: list[QuotedLine], customer_name: str | None) -> Reply:
+        """A YES places the order only if the bot's last message read this exact order back.
+
+        Otherwise the order is checked against the menu and read back, so the next YES can place it.
+        """
         if not session.cart:
             return Reply(text=NO_ORDER_REPLY)
+        if quote:
+            return await self._place(session, quote, customer_name)
         menu = await self._load_menu()
         if isinstance(menu, Reply):
             return menu
-        # Checks the cart against the menu as it is now. Anything that changed is read back first.
-        update = apply_changes(session.cart, ExtractedOrder(), menu)
-        session.cart = update.cart
-        if awaiting_confirmation and update.cart and not update.issues:
-            order = cart_order(update.cart, menu)
-            session.cart = []
-            session.stage = Stage.IDLE
-            logger.info("Order confirmed by %s: %s", session.phone, order_one_line(order))
+        return self._read_back_first(session, menu)
+
+    async def _place(self, session: Session, quote: list[QuotedLine], customer_name: str | None) -> Reply:
+        """Take the stock for the order read back and record it, one order at a time across the restaurant."""
+        try:
+            # Saved with the order taken out before it is placed, so that if saving fails afterwards,
+            # the stored session cannot let a later YES place the same order a second time.
+            await self._sessions.save(session.model_copy(update={"cart": [], "quote": [], "stage": Stage.IDLE}))
+            async with self._sessions.stock_lock():
+                result = await self._orders.place(quote, session.phone, customer_name)
+        except SessionError as exc:
+            logger.error("Order from %s not placed, the session store failed: %s", session.phone, exc)
             return Reply(
-                text=ORDER_CONFIRMED_REPLY,
+                text=ORDER_NOT_PLACED_REPLY,
                 handoff_reason=(
-                    f"Customer confirmed this order, which the bot cannot finalise until Phase 7: {order_one_line(order)}"
+                    f"Customer confirmed an order, but it was not placed and no stock was taken, since the session "
+                    f"store failed ({exc}): {quote_one_line(quote)}"
                 ),
             )
-        reply = self._read_back(session, menu, update.issues, open_question=False)
+
+        if result.outcome is PlaceOutcome.MENU_CHANGED:
+            logger.info("Order from %s not placed: the menu changed since it was read back", session.phone)
+            return self._read_back_first(session, list(result.menu), quote)
+        if result.outcome is PlaceOutcome.FAILED:
+            logger.error("Order from %s not placed: %s", session.phone, result.problem)
+            return Reply(
+                text=ORDER_NOT_PLACED_REPLY,
+                handoff_reason=f"Customer confirmed an order, but it was not placed: {result.problem}",
+            )
+        # Placed, or recorded for a person to check: either way the order is with the restaurant now.
+        session.cart = []
+        session.stage = Stage.IDLE
+        if result.outcome is PlaceOutcome.NEEDS_CHECK:
+            return Reply(text=ORDER_PASSED_TO_TEAM_REPLY, handoff_reason=result.problem)
+        return Reply(text=confirmed_order_text(result.order), handoff_reason=result.problem)
+
+    def _read_back_first(self, session: Session, menu: list[MenuItem], quote: Sequence[QuotedLine] = ()) -> Reply:
+        """Check the cart against the menu as it is now, and read it back before a YES can place it."""
+        update = apply_changes(session.cart, ExtractedOrder(), menu)
+        session.cart = update.cart
+        notes = [*update.issues, *price_change_notes(quote, update.cart, menu)]
+        reply = self._read_back(session, menu, notes, open_question=False)
         return Reply(text=f"{CHECK_BEFORE_CONFIRMING}\n\n{reply.text}")
 
     def _read_back(self, session: Session, menu: list[MenuItem], issues: list[str], open_question: bool) -> Reply:
@@ -198,9 +248,11 @@ class IntentRouter:
         order = cart_order(session.cart, menu)
         if order.lines and not open_question:
             session.stage = Stage.AWAITING_CONFIRMATION
+            session.quote = quote_for(order)
             logger.info("Order read back to %s: %s", session.phone, order_one_line(order))
         else:
             session.stage = Stage.ORDERING if session.cart else Stage.IDLE
+            session.quote = []
         return Reply(text=order_reply_text(order, issues, open_question))
 
     async def _answer_from_menu(self, question: str, history: Sequence[Turn]) -> Reply:
@@ -244,5 +296,6 @@ def get_intent_router() -> IntentRouter:
         get_menu_answerer(),
         get_order_extractor(),
         get_session_store(),
+        get_order_book(),
         get_settings().restaurant_name,
     )

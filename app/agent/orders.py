@@ -1,18 +1,21 @@
 """Applies what the order extractor read to the customer's cart, checked against the menu, and builds
-the reply that reads the whole order back with a total.
+the reply that reads the whole order back with a total, and the one that confirms a placed order.
 
 Plain code on purpose: availability, stock, prices and the total all come straight from the menu
 rows, never from the language model, since the readback is what the customer checks before an order
 becomes final.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+from decimal import Decimal
 
 from app.models.menu import MenuItem, format_price
-from app.models.order import ExtractedLineStatus, ExtractedOrder, Order, OrderAction, OrderLine
+from app.models.order import ExtractedLineStatus, ExtractedOrder, Order, OrderAction, OrderLine, PlacedOrder, QuotedLine
 from app.models.session import CartLine
 
 SUMMARY_INTRO = "Here is your order:"
+CONFIRMED_INTRO = "Thank you, your order is confirmed!"
 CONFIRM_PROMPT = "Reply *YES* to confirm, or tell me what to add, remove or change."
 CHOOSE_THEN_CONFIRM_PROMPT = "Tell me which one you would like, then reply *YES* to confirm."
 CHOOSE_PROMPT = "Tell me which one you would like."
@@ -133,13 +136,54 @@ def order_reply_text(order: Order, issues: list[str], open_question: bool) -> st
 
 
 def format_order_summary(order: Order) -> str:
-    lines = [SUMMARY_INTRO]
-    lines += [f"• {line.quantity} x {line.item.display_name}: {format_price(line.total)}" for line in order.lines]
-    lines.append(f"*Total: {format_price(order.total)}*")
-    return "\n".join(lines)
+    return "\n".join([SUMMARY_INTRO, *_priced_lines(order)])
+
+
+def _priced_lines(order: Order) -> list[str]:
+    """Each line with its price, then the total."""
+    lines = [f"• {line.quantity} x {line.item.display_name}: {format_price(line.total)}" for line in order.lines]
+    return [*lines, f"*Total: {format_price(order.total)}*"]
 
 
 def order_one_line(order: Order) -> str:
     """The order on one line, for logs and handoff notes."""
     items = ", ".join(f"{line.quantity} x {line.item.display_name}" for line in order.lines)
     return f"{items}, total {format_price(order.total)}"
+
+
+def quote_for(order: Order) -> list[QuotedLine]:
+    """The order as it is being read back, at the prices quoted, so a YES places exactly this."""
+    return [QuotedLine(item_id=line.item.item_id, quantity=line.quantity, unit_price=line.item.price) for line in order.lines]
+
+
+def quote_matches_cart(quote: Sequence[QuotedLine], cart: Sequence[CartLine]) -> bool:
+    """True if the quote holds exactly the cart's items and quantities."""
+    return bool(quote) and sorted((line.item_id, line.quantity) for line in quote) == sorted(
+        (line.item_id, line.quantity) for line in cart
+    )
+
+
+def price_change_notes(quote: Sequence[QuotedLine], cart: Sequence[CartLine], menu: list[MenuItem]) -> list[str]:
+    """A note for each item still in the cart whose price is no longer the one quoted."""
+    by_id = {item.item_id: item for item in menu}
+    quoted = {line.item_id: line.unit_price for line in quote}
+    notes = []
+    for line in cart:
+        item = by_id.get(line.item_id)
+        if item is not None and line.item_id in quoted and item.price != quoted[line.item_id]:
+            notes.append(
+                f"• {item.display_name} is now {format_price(item.price)} (it was {format_price(quoted[line.item_id])})."
+            )
+    return notes
+
+
+def quote_one_line(quote: Sequence[QuotedLine]) -> str:
+    """A quote on one line, for handoff notes when the order could not be placed."""
+    items = ", ".join(f"{line.quantity} x {line.item_id}" for line in quote)
+    total = sum((line.unit_price * line.quantity for line in quote), Decimal(0))
+    return f"{items}, total {format_price(total)}"
+
+
+def confirmed_order_text(placed: PlacedOrder) -> str:
+    """The reply once an order is placed: its number, then the whole order with its total."""
+    return "\n".join([CONFIRMED_INTRO, f"Order number: *{placed.order_id}*", "", *_priced_lines(placed.order)])

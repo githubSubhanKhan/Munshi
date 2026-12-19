@@ -59,7 +59,8 @@ Munshi/
 2. Copy `.env.example` to `.env` and fill in the values:
 
    * `WHATSAPP_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_VERIFY_TOKEN`, `WHATSAPP_APP_SECRET`
-   * `GOOGLE_SHEETS_CREDENTIALS_PATH` (the service account JSON, kept in `credentials/`), `GOOGLE_SHEET_ID`
+   * `GOOGLE_SHEETS_CREDENTIALS_PATH` (the service account JSON, kept in `credentials/`), `GOOGLE_SHEET_ID`. Share the sheet with the service account as Editor, since confirmed orders change the stock and add a row to the `Orders` tab (created by the app the first time an order is placed).
+   * `RESTAURANT_TIMEZONE` (optional, the time zone order times are written in, `Asia/Karachi` by default)
    * `LLM_API_KEY` (Google Gemini API key)
    * `RESTAURANT_NAME` (optional, shown in the greeting and the menu)
    * `WHISPER_API_KEY` (OpenAI API key)
@@ -77,7 +78,7 @@ Munshi/
 
    If `requests` prints a `RequestsDependencyWarning` about `charset_normalizer`, Application Control is blocking that package's compiled module too. Reinstall it as pure Python with `pip install --force-reinstall --no-deps --no-binary charset_normalizer charset_normalizer`.
 
-   To fill an empty development sheet with a sample menu, run `python -m scripts.seed_sample_menu`. To print the menu as the app reads it, run `python -m scripts.show_menu`. To see the replies the bot would send, without WhatsApp, run `python -m scripts.ask` (add `--orders` for sample orders or `--conversation` for sample conversations, or pass your own messages in quotes, which are sent as one conversation).
+   To fill an empty development sheet with a sample menu, run `python -m scripts.seed_sample_menu`. To print the menu as the app reads it, run `python -m scripts.show_menu`. To see the replies the bot would send, without WhatsApp, run `python -m scripts.ask` (add `--orders` for sample orders or `--conversation` for sample conversations, or pass your own messages in quotes, which are sent as one conversation). A confirmed order in `scripts.ask` is a dry run that prints the stock changes and the order row instead of writing them, unless `--place-orders` is added.
 
    Run the tests with `pytest`.
 
