@@ -244,7 +244,7 @@ Deviations and notes:
 
 ## Phase 7: Order confirmation and stock update
 
-Status: built, and checked against the live sheet and model with a script. The live WhatsApp confirmation (the runnable milestone) is still to do, so the phase is not complete yet.
+Status: complete
 
 Date: 2026-12-19
 
@@ -259,16 +259,16 @@ Built:
 * `scripts/ask.py`: confirmed orders are a dry run by default, printing the row and the stock cells it would write. `--place-orders` writes them.
 * New settings: `GOOGLE_SHEETS_ORDERS_TAB` (default `Orders`) and `RESTAURANT_TIMEZONE` (default `Asia/Karachi`, falls back to UTC with an error in the log if the name is unknown).
 
-Verified so far:
+Verified:
 * `pytest` passes, 430 tests in the VM (77 new: the order book's steps and every failure point, stock cell positions, the Google writes against fake tabs, the orders header check, the stock lock in both stores, quotes, price change notes, the confirmation reply, and the router's confirmation paths, including the real order book against a sheet kept in memory).
 * The router test where two customers confirm 3 of the last 4 Mutton Karahi (Full) at the same moment gives one placed order, one readback saying "only 1 left", stock 1, and one order row. Run again with the stock lock switched off, the same test fails, so it does catch a missing lock.
 * `python -m scripts.show_menu` read all 25 items through the new store.
 * `python -m scripts.ask --delay 5 "1 raita aur 2 roti" "yes"` (dry run) against the live sheet and `gemini-3.5-flash-lite`: read back Rs 130, then printed the order row and the stock writes for row 17 (Raita, 40 to 39) and row 16 (Roti, 100 to 98) in column F, which are the right cells in the sheet.
 * `python -m scripts.ask --place-orders --delay 5 "1 raita" "yes"` against the live sheet: created the `Orders` tab with its header, added order `261219-YMFK` with status `confirmed`, and Raita's stock in the Menu tab went from 40 to 39, checked by reading both tabs back with gspread. The YES took 6.1 seconds, including creating the tab. That test row (customer `+local1`) and the lower Raita stock were left in the development sheet.
 
-Still to do for this phase: with uvicorn and ngrok running, order on WhatsApp, reply YES, and check that the confirmation with an order number arrives, the stock of each item went down by the amount ordered in the Menu tab, and a new `confirmed` row is in the `Orders` tab.
+* Live milestone: with uvicorn in the VM and ngrok forwarding to it, the developer ordered from their phone on WhatsApp and replied YES. The developer confirmed the confirmation with an order number arrived and the stock in the Menu tab went down by the amounts ordered. Reading the `Orders` tab back afterwards showed the new row: order `261219-9JNY`, placed `2026-12-19 15:42:47 PKT`, the developer's number and WhatsApp profile name, `1 x Kheer, 1 x Chicken Tikka, 1 x Raita, 1 x Salad`, total `880`, status `confirmed`.
 
-How to run it again: `python -m scripts.ask "1 raita" "yes"` for a dry run, or add `--place-orders` to write to the sheet.
+How to run it again: `python -m scripts.ask "1 raita" "yes"` for a dry run, or add `--place-orders` to write to the sheet. For WhatsApp, start uvicorn and ngrok as in Phase 1, order, and reply YES.
 
 Deviations and notes:
 * `PHASES.md` lists the statuses pending and confirmed. Here `pending` means the bot has recorded the order but has not finished taking its stock, and `confirmed` means the stock is taken and the order is final. A row left `pending` is the signal that a person must check it. Staff can add statuses of their own afterwards: the bot never reads the status back.
