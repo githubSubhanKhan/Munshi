@@ -545,6 +545,8 @@ def test_yes_straight_after_the_readback_places_the_order():
     )
     assert not confirmed.needs_handoff
     assert orders.calls == [([QuotedLine(item_id="BIR-CHK-F", quantity=2, unit_price=Decimal("850"))], PHONE, "Test Customer")]
+    # The reply carries the placed order, so the restaurant is told about it.
+    assert confirmed.new_order == placed_result(orders.calls[0][0], PHONE, "Test Customer")
     session = stored(sessions)
     assert session.cart == []
     assert session.stage is Stage.IDLE
@@ -625,6 +627,7 @@ def test_order_changed_since_the_readback_is_read_back_again_not_placed():
     assert "Chicken Tikka is no longer available, so I took it out of your order." in yes.text
     assert "*Total: Rs 1,700*" in yes.text
     assert not yes.needs_handoff
+    assert yes.new_order is None
     session = stored(sessions)
     assert session.cart == [CartLine(item_id="BIR-CHK-F", quantity=2)]
     assert session.stage is Stage.AWAITING_CONFIRMATION
@@ -655,6 +658,7 @@ def test_order_that_could_not_be_placed_goes_to_a_person_and_keeps_the_cart(capl
     assert yes.text == router_module.ORDER_NOT_PLACED_REPLY
     assert "nothing was written" in yes.handoff_reason
     assert "nothing was written" in caplog.text
+    assert yes.new_order is None
     # A second YES is not taken as placing it: the order is read back first.
     assert again.text.startswith(router_module.CHECK_BEFORE_CONFIRMING)
     assert len(orders.calls) == 1
@@ -664,10 +668,13 @@ def test_order_that_could_not_be_placed_goes_to_a_person_and_keeps_the_cart(capl
 def test_order_left_for_a_person_to_check_clears_the_cart():
     sessions = InMemorySessionStore(ttl_seconds=60)
     problem = "Order 261219-TEST is recorded as pending in row 2 of the orders tab, but taking its stock failed"
-    orders = FakeOrderBook(PlaceResult(outcome=PlaceOutcome.NEEDS_CHECK, problem=problem))
+    needs_check = PlaceResult(outcome=PlaceOutcome.NEEDS_CHECK, problem=problem)
+    orders = FakeOrderBook(needs_check)
     _, yes = chat(ordered_then(Intent.ORDER_CONFIRMATION, sessions=sessions, orders=orders), "2 full chicken biryani", "yes")
     assert yes.text == router_module.ORDER_PASSED_TO_TEAM_REPLY
     assert yes.handoff_reason == problem
+    # The restaurant is told about it too, since it is recorded and a person must act on it.
+    assert yes.new_order == needs_check
     assert stored(sessions).cart == []
 
 
@@ -677,12 +684,14 @@ def test_placed_order_with_a_status_problem_is_confirmed_and_flagged():
     _, yes = chat(ordered_then(Intent.ORDER_CONFIRMATION, orders=orders), "2 full chicken biryani", "yes")
     assert yes.text.startswith(CONFIRMED_INTRO)
     assert "still pending" in yes.handoff_reason
+    assert "still pending" in yes.new_order.problem
 
 
 def test_stock_lock_unavailable_places_nothing_and_keeps_the_cart():
     sessions, orders = BrokenStore("stock_lock"), FakeOrderBook()
     _, yes = chat(ordered_then(Intent.ORDER_CONFIRMATION, sessions=sessions, orders=orders), "2 full chicken biryani", "yes")
     assert yes.text == router_module.ORDER_NOT_PLACED_REPLY
+    assert yes.new_order is None
     assert "no stock was taken" in yes.handoff_reason
     assert "2 x BIR-CHK-F, total Rs 1,700" in yes.handoff_reason
     assert orders.calls == []
@@ -726,6 +735,7 @@ def test_confirmed_order_takes_the_stock_and_is_recorded():
     router = ordered_then(Intent.ORDER_CONFIRMATION, menu=menu, orders=orders)
     _, yes = chat(router, "2 full chicken biryani", "yes", sender_name="Test Customer")
     assert yes.text.startswith(f"{CONFIRMED_INTRO}\nOrder number: *261219-REAL*")
+    assert yes.new_order.order.order_id == "261219-REAL"
     assert storage.stock("BIR-CHK-F") == 13
     [_, row] = storage.orders
     assert row[0] == "261219-REAL"

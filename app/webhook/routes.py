@@ -11,9 +11,11 @@ from fastapi.responses import PlainTextResponse
 from app.agent.router import IntentRouter, get_intent_router
 from app.config import Settings, get_settings
 from app.models.message import IncomingMessage
+from app.models.reply import Reply
+from app.notify.restaurant import RestaurantNotifier, get_restaurant_notifier
 from app.session.store import SessionError, SessionStore, get_session_store
 from app.webhook.client import WhatsAppClient, WhatsAppSendError, split_text, whatsapp_client
-from app.webhook.parser import extract_messages
+from app.webhook.parser import extract_failed_deliveries, extract_messages
 from app.webhook.security import is_valid_signature
 
 logger = logging.getLogger(__name__)
@@ -70,6 +72,7 @@ async def receive_webhook(
     client: Annotated[WhatsAppClient, Depends(get_whatsapp_client)],
     sessions: Annotated[SessionStore, Depends(get_session_store)],
     agent: Annotated[IntentRouter, Depends(get_intent_router)],
+    notifier: Annotated[RestaurantNotifier, Depends(get_restaurant_notifier)],
 ) -> dict[str, str]:
     """Meta posts every incoming message and delivery status here.
 
@@ -92,6 +95,13 @@ async def receive_webhook(
         raise HTTPException(status_code=400, detail="Body is not valid JSON")
 
     logger.debug("Webhook payload: %s", payload)
+    for failure in extract_failed_deliveries(payload, settings.whatsapp_phone_number_id):
+        logger.error(
+            "WhatsApp could not deliver message %s to %s: %s",
+            failure.message_id,
+            failure.recipient,
+            "; ".join(failure.errors) or "no reason given",
+        )
     for message in extract_messages(payload, settings.whatsapp_phone_number_id):
         if await is_repeat(sessions, message.message_id):
             logger.info("Skipping repeat delivery of message %s", message.message_id)
@@ -105,7 +115,7 @@ async def receive_webhook(
             message.text,
         )
         if message.message_type not in NO_REPLY_MESSAGE_TYPES:
-            background_tasks.add_task(send_reply, client, agent, message)
+            background_tasks.add_task(send_reply, client, agent, notifier, message)
     return {"status": "received"}
 
 
@@ -119,15 +129,28 @@ async def is_repeat(sessions: SessionStore, message_id: str) -> bool:
         return False
 
 
-async def send_reply(client: WhatsAppClient, agent: IntentRouter, message: IncomingMessage) -> None:
-    """Work out the reply to one message and send it, split into several messages if it is long."""
+async def send_reply(
+    client: WhatsAppClient, agent: IntentRouter, notifier: RestaurantNotifier, message: IncomingMessage
+) -> None:
+    """Work out the reply to one message and send it, split into several messages if it is long.
+
+    If the message placed an order, the restaurant is told about it once the customer has their reply,
+    and also when the reply could not be sent, since the order is placed either way.
+    """
     try:
-        text = (await agent.reply_to(message)).text
+        reply = await agent.reply_to(message)
     except Exception:
         # Runs as a background task, so nothing above would report a crash. Log it and still answer.
         logger.exception("Could not build a reply to message %s", message.message_id)
-        text = SOMETHING_WENT_WRONG_REPLY
+        reply = Reply(text=SOMETHING_WENT_WRONG_REPLY)
 
+    await send_text(client, message, reply.text)
+    if reply.new_order is not None:
+        await notifier.order_placed(reply.new_order)
+
+
+async def send_text(client: WhatsAppClient, message: IncomingMessage, text: str) -> None:
+    """Send the reply to one message, stopping at the first part that cannot be sent."""
     for part in split_text(text):
         try:
             reply_id = await client.send_text(message.sender, part)

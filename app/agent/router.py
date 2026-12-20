@@ -10,8 +10,9 @@ steps as the same words typed. One that cannot be made out is passed to a person
 Menu, price and stock questions are answered from the live menu. Orders and changes to them update
 the cart, and every change is answered with the whole order read back with a total. A YES counts
 only straight after such a readback, and places exactly the order read back: its stock is taken
-from the menu and it is recorded in the orders tab (app/sheets/orders.py). Anything the bot cannot
-handle or did not understand is passed to a person.
+from the menu and it is recorded in the orders tab (app/sheets/orders.py). The reply then carries the
+order, so the restaurant is told about it (app/notify). Anything the bot cannot handle or did not
+understand is passed to a person.
 """
 
 import logging
@@ -274,8 +275,8 @@ class IntentRouter:
         session.cart = []
         session.stage = Stage.IDLE
         if result.outcome is PlaceOutcome.NEEDS_CHECK:
-            return Reply(text=ORDER_PASSED_TO_TEAM_REPLY, handoff_reason=result.problem)
-        return Reply(text=confirmed_order_text(result.order), handoff_reason=result.problem)
+            return Reply(text=ORDER_PASSED_TO_TEAM_REPLY, handoff_reason=result.problem, new_order=result)
+        return Reply(text=confirmed_order_text(result.order), handoff_reason=result.problem, new_order=result)
 
     def _read_back_first(self, session: Session, menu: list[MenuItem], quote: Sequence[QuotedLine] = ()) -> Reply:
         """Check the cart against the menu as it is now, and read it back before a YES can place it."""

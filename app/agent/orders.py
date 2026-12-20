@@ -136,10 +136,10 @@ def order_reply_text(order: Order, issues: list[str], open_question: bool) -> st
 
 
 def format_order_summary(order: Order) -> str:
-    return "\n".join([SUMMARY_INTRO, *_priced_lines(order)])
+    return "\n".join([SUMMARY_INTRO, *priced_lines(order)])
 
 
-def _priced_lines(order: Order) -> list[str]:
+def priced_lines(order: Order) -> list[str]:
     """Each line with its price, then the total."""
     lines = [f"• {line.quantity} x {line.item.display_name}: {format_price(line.total)}" for line in order.lines]
     return [*lines, f"*Total: {format_price(order.total)}*"]
@@ -186,4 +186,4 @@ def quote_one_line(quote: Sequence[QuotedLine]) -> str:
 
 def confirmed_order_text(placed: PlacedOrder) -> str:
     """The reply once an order is placed: its number, then the whole order with its total."""
-    return "\n".join([CONFIRMED_INTRO, f"Order number: *{placed.order_id}*", "", *_priced_lines(placed.order)])
+    return "\n".join([CONFIRMED_INTRO, f"Order number: *{placed.order_id}*", "", *priced_lines(placed.order)])

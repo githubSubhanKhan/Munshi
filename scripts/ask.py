@@ -4,6 +4,9 @@ never in Redis, so the script does not touch the live bot's sessions.
 
 A confirmed order is checked against the live menu as the bot would check it, but nothing is
 written to the sheet unless --place-orders is given: the stock changes it would make are printed.
+The restaurant alert for each confirmed order is printed too, and only sent on WhatsApp, to
+ORDER_ALERT_NUMBERS, with --send-alerts (also for a dry run order, so it checks the alert template
+without taking any stock).
 
 Run from the project root:
     python -m scripts.ask                                    (the built in sample questions)
@@ -13,6 +16,7 @@ Run from the project root:
     python -m scripts.ask "2 full biryani" "aur ek raita"    (your own messages, as one conversation)
     python -m scripts.ask --place-orders "1 raita" "yes"     (really take the stock and record the order)
     python -m scripts.ask @order.ogg "yes"                   (a message starting with @ is a voice note, read from that file)
+    python -m scripts.ask --send-alerts "1 raita" "yes"      (really send the restaurant alert on WhatsApp)
 """
 
 import argparse
@@ -32,6 +36,7 @@ from app.nlp.intent_classifier import IntentClassifier
 from app.nlp.llm import GeminiLLM
 from app.nlp.menu_answers import MenuAnswerer
 from app.nlp.order_extractor import OrderExtractor
+from app.notify.restaurant import RestaurantNotifier, get_restaurant_notifier, restaurant_notifier
 from app.session.store import InMemorySessionStore
 from app.sheets.google_source import get_google_sheets_store
 from app.sheets.menu import get_menu_repository
@@ -118,6 +123,31 @@ class LocalVoiceNotes:
         return MediaFile(content=content, mime_type=AUDIO_TYPES.get(path.suffix.lower(), "application/octet-stream"))
 
 
+class PrintedAlerts:
+    """Prints the restaurant alerts the live bot would send, instead of sending them."""
+
+    async def send_text(self, to: str, body: str) -> str:
+        print(f"    ALERT to {to} (printed, not sent):")
+        print("\n".join(f"      {line}" for line in body.splitlines()))
+        return "not-sent"
+
+    async def send_template(self, to: str, name: str, language: str, parameters: Sequence[str] = ()) -> str:
+        print(f"    ALERT to {to} as template {name!r} ({language}) (printed, not sent):")
+        for number, value in enumerate(parameters, start=1):
+            print(f"      {{{{{number}}}}} {value}")
+        return "not-sent"
+
+
+def printed_notifier(settings) -> RestaurantNotifier:
+    """Prints the alerts, to the configured numbers, or to a stand in number when none are set."""
+    notifier = restaurant_notifier(settings, PrintedAlerts())
+    if notifier.numbers:
+        return notifier
+    return RestaurantNotifier(
+        PrintedAlerts(), ["restaurant"], settings.order_alert_template.strip(), settings.order_alert_template_language
+    )
+
+
 class DryRunStore:
     """Reads the live menu, but prints the writes an order would make instead of making them."""
 
@@ -148,6 +178,9 @@ async def main() -> int:
     parser.add_argument("--conversation", action="store_true", help="send the built in conversations")
     parser.add_argument(
         "--place-orders", action="store_true", help="really take the stock and record confirmed orders in the sheet"
+    )
+    parser.add_argument(
+        "--send-alerts", action="store_true", help="really send the restaurant alerts on WhatsApp to ORDER_ALERT_NUMBERS"
     )
     parser.add_argument("messages", nargs="*", help="send these messages, as one conversation")
     args = parser.parse_args()
@@ -184,6 +217,7 @@ async def main() -> int:
         VoiceTranscriber(LocalVoiceNotes(), llm),
         settings.restaurant_name,
     )
+    notifier = get_restaurant_notifier() if args.send_alerts else printed_notifier(settings)
 
     samples = [
         (f"local{conversation_number}", text, expected)
@@ -215,6 +249,8 @@ async def main() -> int:
         print("\n".join(f"      {line}" for line in reply.text.splitlines()))
         if reply.needs_handoff:
             print(f"    HANDOFF: {reply.handoff_reason}")
+        if reply.new_order is not None:
+            await notifier.order_placed(reply.new_order)
     return 0
 
 

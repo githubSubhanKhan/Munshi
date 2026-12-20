@@ -3,19 +3,25 @@ import hmac
 import json
 import logging
 
+from datetime import UTC, datetime
+
 import pytest
 from fastapi.testclient import TestClient
 
 from app.agent.router import get_intent_router
 from app.config import Settings, get_settings
 from app.main import app
+from app.models.order import Order, OrderLine, PlacedOrder, PlaceOutcome, PlaceResult
 from app.models.reply import Reply
+from app.notify.restaurant import get_restaurant_notifier
 from app.session.store import InMemorySessionStore, SessionError, get_session_store
 from app.webhook.client import MAX_TEXT_CHARS, WhatsAppSendError
 from app.webhook.routes import SOMETHING_WENT_WRONG_REPLY, get_whatsapp_client
+from tests.menu_samples import RAITA
 from tests.payloads import (
     PHONE_NUMBER_ID,
     SENDER,
+    failed_status_payload,
     media_message,
     messages_payload,
     reaction_message,
@@ -42,16 +48,39 @@ class FakeWhatsAppClient:
 class FakeAgent:
     """Stands in for the intent router: answers every message with a reply that names its text."""
 
-    def __init__(self, reply_text: str | None = None, crash: bool = False) -> None:
+    def __init__(self, reply_text: str | None = None, crash: bool = False, new_order: PlaceResult | None = None) -> None:
         self.reply_text = reply_text
         self.crash = crash
+        self.new_order = new_order
         self.messages = []
 
     async def reply_to(self, message):
         self.messages.append(message)
         if self.crash:
             raise RuntimeError("simulated bug")
-        return Reply(text=self.reply_text or f"reply to {message.message_type}: {message.text}")
+        text = self.reply_text or f"reply to {message.message_type}: {message.text}"
+        return Reply(text=text, new_order=self.new_order)
+
+
+class FakeNotifier:
+    """Records each order the restaurant is told about, and how many customer replies were sent by then."""
+
+    def __init__(self, whatsapp: FakeWhatsAppClient) -> None:
+        self.whatsapp = whatsapp
+        self.orders: list[tuple[PlaceResult, int]] = []
+
+    async def order_placed(self, result: PlaceResult) -> None:
+        self.orders.append((result, len(self.whatsapp.sent)))
+
+
+def placed_order() -> PlaceResult:
+    placed = PlacedOrder(
+        order_id="261220-K4QX",
+        placed_at=datetime(2026, 12, 20, 10, 42, tzinfo=UTC),
+        customer_phone=SENDER,
+        order=Order(lines=(OrderLine(item=RAITA, quantity=1),)),
+    )
+    return PlaceResult(outcome=PlaceOutcome.PLACED, order=placed)
 
 
 class BrokenSessionStore(InMemorySessionStore):
@@ -89,12 +118,18 @@ def agent():
 
 
 @pytest.fixture
-def client(whatsapp, settings, agent):
+def notifier(whatsapp):
+    return FakeNotifier(whatsapp)
+
+
+@pytest.fixture
+def client(whatsapp, settings, agent, notifier):
     sessions = InMemorySessionStore(ttl_seconds=60)
     app.dependency_overrides[get_settings] = lambda: settings
     app.dependency_overrides[get_whatsapp_client] = lambda: whatsapp
     app.dependency_overrides[get_session_store] = lambda: sessions
     app.dependency_overrides[get_intent_router] = lambda: agent
+    app.dependency_overrides[get_restaurant_notifier] = lambda: notifier
     yield TestClient(app)
     app.dependency_overrides.clear()
 
@@ -233,6 +268,57 @@ def test_failed_send_is_logged_and_still_acknowledged(client, caplog):
         response = post_signed(client, messages_payload(text_message(message_id="wamid.FAIL")))
     assert response.status_code == 200
     assert "simulated failure" in caplog.text
+
+
+# Restaurant alerts
+
+
+def test_placed_order_is_sent_to_the_restaurant_after_the_customers_reply(client, whatsapp, notifier):
+    order = placed_order()
+    app.dependency_overrides[get_intent_router] = lambda: FakeAgent(reply_text="Your order is confirmed!", new_order=order)
+    post_signed(client, messages_payload(text_message("yes", message_id="wamid.YES")))
+    assert whatsapp.sent == [(SENDER, "Your order is confirmed!")]
+    assert notifier.orders == [(order, 1)]
+
+
+def test_restaurant_is_told_even_when_the_customers_reply_cannot_be_sent(client, whatsapp, caplog):
+    failing = FakeWhatsAppClient(fail=True)
+    notifier = FakeNotifier(failing)
+    order = placed_order()
+    app.dependency_overrides[get_whatsapp_client] = lambda: failing
+    app.dependency_overrides[get_restaurant_notifier] = lambda: notifier
+    app.dependency_overrides[get_intent_router] = lambda: FakeAgent(new_order=order)
+    with caplog.at_level(logging.ERROR, logger="app.webhook.routes"):
+        post_signed(client, messages_payload(text_message("yes", message_id="wamid.YESFAIL")))
+    assert "Could not reply to message wamid.YESFAIL" in caplog.text
+    assert notifier.orders == [(order, 0)]
+
+
+def test_reply_without_a_new_order_tells_the_restaurant_nothing(client, whatsapp, notifier):
+    post_signed(client, messages_payload(text_message("menu")))
+    assert len(whatsapp.sent) == 1
+    assert notifier.orders == []
+
+
+def test_crash_while_building_the_reply_tells_the_restaurant_nothing(client, notifier):
+    app.dependency_overrides[get_intent_router] = lambda: FakeAgent(crash=True, new_order=placed_order())
+    post_signed(client, messages_payload(text_message(message_id="wamid.CRASH2")))
+    assert notifier.orders == []
+
+
+def test_failed_delivery_is_logged_with_whatsapps_reason_and_gets_no_reply(client, whatsapp, agent, caplog):
+    with caplog.at_level(logging.ERROR, logger="app.webhook.routes"):
+        response = post_signed(client, failed_status_payload("wamid.ALERT1", "923331112222"))
+    assert response.status_code == 200
+    assert "WhatsApp could not deliver message wamid.ALERT1 to 923331112222" in caplog.text
+    assert "more than 24 hours have passed" in caplog.text
+    assert whatsapp.sent == [] and agent.messages == []
+
+
+def test_failed_delivery_to_another_business_number_is_not_logged(client, caplog):
+    with caplog.at_level(logging.ERROR, logger="app.webhook.routes"):
+        post_signed(client, failed_status_payload(phone_number_id="OTHER_NUMBER"))
+    assert "could not deliver" not in caplog.text
 
 
 # Signature and body checks

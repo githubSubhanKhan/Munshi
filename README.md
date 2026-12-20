@@ -64,6 +64,7 @@ Munshi/
    * `LLM_API_KEY` (Google Gemini API key, also used to transcribe voice notes)
    * `RESTAURANT_NAME` (optional, shown in the greeting and the menu)
    * `REDIS_URL` (Redis for carts and conversation memory, for example `redis://localhost:6379/0`. On Ubuntu, install Redis with `sudo apt install redis-server`.)
+   * `ORDER_ALERT_NUMBERS`, `ORDER_ALERT_TEMPLATE` (the restaurant's WhatsApp numbers that are told about each new order, and the message template used to tell them. See "Order alerts" below.)
 
 3. Run the app locally.
 
@@ -77,7 +78,7 @@ Munshi/
 
    If `requests` prints a `RequestsDependencyWarning` about `charset_normalizer`, Application Control is blocking that package's compiled module too. Reinstall it as pure Python with `pip install --force-reinstall --no-deps --no-binary charset_normalizer charset_normalizer`.
 
-   To fill an empty development sheet with a sample menu, run `python -m scripts.seed_sample_menu`. To print the menu as the app reads it, run `python -m scripts.show_menu`. To see the replies the bot would send, without WhatsApp, run `python -m scripts.ask` (add `--orders` for sample orders or `--conversation` for sample conversations, or pass your own messages in quotes, which are sent as one conversation). A confirmed order in `scripts.ask` is a dry run that prints the stock changes and the order row instead of writing them, unless `--place-orders` is added.
+   To fill an empty development sheet with a sample menu, run `python -m scripts.seed_sample_menu`. To print the menu as the app reads it, run `python -m scripts.show_menu`. To see the replies the bot would send, without WhatsApp, run `python -m scripts.ask` (add `--orders` for sample orders or `--conversation` for sample conversations, or pass your own messages in quotes, which are sent as one conversation). A confirmed order in `scripts.ask` is a dry run that prints the stock changes and the order row instead of writing them, unless `--place-orders` is added. The restaurant's alert for that order is printed too, and is only sent on WhatsApp if `--send-alerts` is added.
 
    Run the tests with `pytest`.
 
@@ -88,6 +89,43 @@ Munshi/
    ```
 
 5. Point the WhatsApp Cloud API webhook at `https://<ngrok-url>/webhook`, verify it with `WHATSAPP_VERIFY_TOKEN`, and subscribe to the `messages` webhook field.
+
+## Order alerts
+
+When a customer confirms an order, the bot first replies to the customer, then sends the order to the restaurant's own WhatsApp numbers (`ORDER_ALERT_NUMBERS`, for example the owner's and the kitchen's phones). The alert holds the order number, the customer's WhatsApp name and number, the items, the total, and whether the order is final or needs a person to check it.
+
+WhatsApp only lets a business send ordinary text to a number that messaged it in the last 24 hours. A restaurant phone does not do that every day, so alerts are sent as a message template, which Meta approves once and which can then be sent at any time.
+
+1. In Meta's WhatsApp Manager, open Message templates for the WhatsApp Business Account that holds the bot's number, and create a template:
+   * Category: Utility
+   * Name: `new_order_alert`
+   * Language: English
+   * Variable type: Number
+   * Body:
+
+     ```
+     New order {{1}}
+
+     Customer: {{2}}
+     Items: {{3}}
+     Total: {{4}}
+     Status: {{5}}
+
+     This alert was sent automatically when the customer confirmed the order on WhatsApp.
+     ```
+
+   * Sample values, which Meta asks for to review the template:
+     * `{{1}}`: `261220-K4QX`
+     * `{{2}}`: `Ali, +923001234567`
+     * `{{3}}`: `2 x Chicken Biryani (Full), 1 x Raita`
+     * `{{4}}`: `Rs 1,780`
+     * `{{5}}`: `Confirmed. The stock is already taken from the sheet.`
+
+2. Once Meta shows the template as Active, set `ORDER_ALERT_TEMPLATE=new_order_alert` in `.env`, and `ORDER_ALERT_TEMPLATE_LANGUAGE` to the language code Meta shows for it if that is not `en`.
+3. Set `ORDER_ALERT_NUMBERS` to the numbers to alert, country code first, separated by commas. While the bot uses Meta's test number, add each of them to the test number's recipient list too (Meta app > WhatsApp > API Setup).
+4. Check it without placing a real order: `python -m scripts.ask --send-alerts "1 raita" "yes"` sends the alert for a dry run order, without changing the sheet.
+
+Without `ORDER_ALERT_TEMPLATE`, alerts are sent as plain text, which arrives only if that phone messaged the bot in the last 24 hours. That is enough for a quick test, not for a restaurant. When WhatsApp cannot deliver an alert, or any other message, the server logs "WhatsApp could not deliver message" with WhatsApp's reason.
 
 ## Current status
 

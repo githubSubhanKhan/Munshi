@@ -76,3 +76,32 @@ def status_payload(status: str = "delivered") -> dict:
     return _envelope(
         {"statuses": [{"id": "wamid.OUT1", "status": status, "timestamp": "1763700001", "recipient_id": SENDER}]}
     )
+
+
+# What WhatsApp says, in a failed status, about plain text sent outside the 24 hour window.
+RE_ENGAGEMENT_ERROR = {
+    "code": 131047,
+    "title": "Re-engagement message",
+    "message": "Re-engagement message",
+    "error_data": {
+        "details": "Message failed to send because more than 24 hours have passed since the customer last replied to this number."
+    },
+    "href": "https://developers.facebook.com/docs/whatsapp/cloud-api/support/error-codes/",
+}
+
+
+def failed_status_payload(
+    message_id: str = "wamid.OUT1",
+    recipient: str = SENDER,
+    errors: list | None = None,
+    phone_number_id: str = PHONE_NUMBER_ID,
+) -> dict:
+    """WhatsApp saying that a message it accepted earlier could not be delivered."""
+    status = {
+        "id": message_id,
+        "status": "failed",
+        "timestamp": "1763700001",
+        "recipient_id": recipient,
+        "errors": [RE_ENGAGEMENT_ERROR] if errors is None else errors,
+    }
+    return _envelope({"statuses": [status]}, phone_number_id)

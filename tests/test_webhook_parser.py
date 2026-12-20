@@ -3,11 +3,12 @@ import hmac
 
 import pytest
 
-from app.webhook.parser import extract_messages
+from app.webhook.parser import extract_failed_deliveries, extract_messages
 from app.webhook.security import is_valid_signature
 from tests.payloads import (
     PHONE_NUMBER_ID,
     SENDER,
+    failed_status_payload,
     media_message,
     messages_payload,
     reaction_message,
@@ -111,6 +112,52 @@ def test_only_messages_to_the_configured_number_are_kept_from_a_mixed_event():
     other = messages_payload(text_message("other", message_id="wamid.OTHER"), phone_number_id="OTHER_NUMBER")
     ours["entry"].extend(other["entry"])
     assert [m.message_id for m in extract_messages(ours, PHONE_NUMBER_ID)] == ["wamid.OURS"]
+
+
+# Failed deliveries
+
+
+def test_failed_delivery_is_read_with_whatsapps_reason():
+    [failure] = extract_failed_deliveries(failed_status_payload("wamid.ALERT1", "923331112222"), PHONE_NUMBER_ID)
+    assert failure.message_id == "wamid.ALERT1"
+    assert failure.recipient == "923331112222"
+    assert failure.errors == (
+        "131047 Re-engagement message: Message failed to send because more than 24 hours have passed since the "
+        "customer last replied to this number.",
+    )
+
+
+def test_failed_status_is_not_a_message():
+    assert extract_messages(failed_status_payload(), PHONE_NUMBER_ID) == []
+
+
+@pytest.mark.parametrize("status", ["sent", "delivered", "read"])
+def test_other_statuses_are_not_failures(status):
+    assert extract_failed_deliveries(status_payload(status), PHONE_NUMBER_ID) == []
+
+
+def test_messages_are_not_failures():
+    assert extract_failed_deliveries(messages_payload(text_message()), PHONE_NUMBER_ID) == []
+
+
+def test_failure_without_details_keeps_its_code_and_title():
+    payload = failed_status_payload(errors=[{"code": 131026, "title": "Message undeliverable"}])
+    assert extract_failed_deliveries(payload)[0].errors == ("131026 Message undeliverable",)
+
+
+def test_failure_without_errors_is_still_reported():
+    [failure] = extract_failed_deliveries(failed_status_payload(errors=[]))
+    assert failure.errors == ()
+
+
+def test_failure_on_another_business_number_is_skipped():
+    payload = failed_status_payload(phone_number_id="OTHER_NUMBER")
+    assert extract_failed_deliveries(payload, PHONE_NUMBER_ID) == []
+
+
+@pytest.mark.parametrize("payload", [None, [], {"entry": "x"}, {"entry": [{"changes": [{"value": {"statuses": "x"}}]}]}])
+def test_failures_in_malformed_payloads_are_skipped(payload):
+    assert extract_failed_deliveries(payload) == []
 
 
 # Signature check

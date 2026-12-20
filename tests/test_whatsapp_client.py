@@ -5,6 +5,7 @@ import httpx
 import pytest
 
 from app.models.media import MediaDownloadError, MediaTooLargeError
+from app.models.sending import MessageSendError
 from app.webhook.client import MAX_TEXT_CHARS, WhatsAppClient, WhatsAppSendError, split_text
 
 
@@ -79,6 +80,81 @@ def test_missing_config_fails_without_calling_the_api(token, phone_number_id):
 
     with pytest.raises(WhatsAppSendError, match="not set"):
         asyncio.run(make_client(handler, token, phone_number_id).send_text("923001234567", "Hello"))
+
+
+# Message templates (restaurant alerts)
+
+
+def sent_ok(seen: dict):
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["request"] = request
+        return httpx.Response(200, json={"messaging_product": "whatsapp", "messages": [{"id": "wamid.TPL1"}]})
+
+    return handler
+
+
+def test_send_template_posts_its_name_language_and_values_in_order():
+    seen = {}
+    message_id = asyncio.run(
+        make_client(sent_ok(seen)).send_template("923331112222", "new_order_alert", "en", ["261220-K4QX", "Rs 1,780"])
+    )
+    assert message_id == "wamid.TPL1"
+    assert str(seen["request"].url) == "https://graph.facebook.com/v27.0/123456/messages"
+    assert seen["request"].headers["Authorization"] == "Bearer test-token"
+    assert json.loads(seen["request"].content) == {
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": "923331112222",
+        "type": "template",
+        "template": {
+            "name": "new_order_alert",
+            "language": {"code": "en"},
+            "components": [
+                {
+                    "type": "body",
+                    "parameters": [{"type": "text", "text": "261220-K4QX"}, {"type": "text", "text": "Rs 1,780"}],
+                }
+            ],
+        },
+    }
+
+
+def test_template_values_are_put_on_one_line_as_whatsapp_requires():
+    seen = {}
+    asyncio.run(make_client(sent_ok(seen)).send_template("923331112222", "t", "en", ["Ali\nKhan", "a\tb      c "]))
+    parameters = json.loads(seen["request"].content)["template"]["components"][0]["parameters"]
+    assert [value["text"] for value in parameters] == ["Ali Khan", "a b c"]
+
+
+def test_template_without_values_has_no_body_component():
+    seen = {}
+    asyncio.run(make_client(sent_ok(seen)).send_template("923331112222", "hello_world", "en_US"))
+    assert json.loads(seen["request"].content)["template"] == {"name": "hello_world", "language": {"code": "en_US"}}
+
+
+def test_refused_template_says_which_template_was_sent():
+    def handler(request):
+        return httpx.Response(404, json={"error": {"code": 132001, "message": "Template name does not exist in the translation"}})
+
+    with pytest.raises(WhatsAppSendError) as error:
+        asyncio.run(make_client(handler).send_template("923331112222", "new_order_alert", "en", ["a", "b"]))
+    message = str(error.value)
+    assert "132001" in message
+    assert "'new_order_alert' in language 'en' with 2 values" in message
+
+
+def test_template_with_a_rejected_token_names_the_token_not_the_template():
+    def handler(request):
+        return httpx.Response(401, json={"error": {"message": "The session has been invalidated", "code": 190}})
+
+    with pytest.raises(WhatsAppSendError) as error:
+        asyncio.run(make_client(handler).send_template("923331112222", "new_order_alert", "en", ["a"]))
+    assert "WHATSAPP_TOKEN" in str(error.value)
+    assert "new_order_alert" not in str(error.value)
+
+
+def test_send_error_is_a_message_send_error_for_code_outside_webhook():
+    assert issubclass(WhatsAppSendError, MessageSendError)
 
 
 # Downloading media (voice notes)

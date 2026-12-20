@@ -1,9 +1,13 @@
 """Outgoing calls to the WhatsApp Cloud API (Meta's Graph API)."""
 
+from collections.abc import Sequence
+from typing import Any
+
 import httpx
 
 from app.config import Settings
 from app.models.media import MediaDownloadError, MediaFile, MediaTooLargeError
+from app.models.sending import MessageSendError
 
 GRAPH_API_BASE_URL = "https://graph.facebook.com"
 REQUEST_TIMEOUT_SECONDS = 10.0
@@ -33,7 +37,12 @@ def split_text(text: str, limit: int = MAX_TEXT_CHARS) -> list[str]:
     return parts
 
 
-class WhatsAppSendError(Exception):
+def template_text(value: str) -> str:
+    """A value WhatsApp accepts in a template: it refuses line breaks, tabs, and more than 4 spaces in a row."""
+    return " ".join(value.split())
+
+
+class WhatsAppSendError(MessageSendError):
     """The Cloud API refused a message, or could not be reached."""
 
 
@@ -52,17 +61,35 @@ class WhatsAppClient:
         self._transport = transport
 
     async def send_text(self, to: str, body: str) -> str:
-        """Send a plain text message and return the message id WhatsApp assigns to it."""
+        """Send a plain text message and return the message id WhatsApp assigns to it.
+
+        WhatsApp delivers it only if the recipient messaged this number in the last 24 hours. If not, the
+        API still accepts it, and the failure arrives later as a delivery status on the webhook.
+        """
+        return await self._send(to, {"type": "text", "text": {"preview_url": False, "body": body}})
+
+    async def send_template(self, to: str, name: str, language: str, parameters: Sequence[str] = ()) -> str:
+        """Send a message template Meta has approved, filling its body's {{1}}, {{2}}, ... in order.
+
+        Unlike text, a template is delivered at any time, even to a number that never messaged this one.
+        Returns the message id WhatsApp assigns to it.
+        """
+        template: dict[str, Any] = {"name": name, "language": {"code": language}}
+        if parameters:
+            values = [{"type": "text", "text": template_text(value)} for value in parameters]
+            template["components"] = [{"type": "body", "parameters": values}]
+        hint = (
+            f"Sent as template {name!r} in language {language!r} with {len(parameters)} values: Meta must have "
+            "approved a template with exactly this name and language, taking that many values."
+        )
+        return await self._send(to, {"type": "template", "template": template}, refused_hint=hint)
+
+    async def _send(self, to: str, message: dict[str, Any], refused_hint: str = "") -> str:
+        """Post one message. refused_hint is added to the error when the API refuses it."""
         if not self._token or not self._phone_number_id:
             raise WhatsAppSendError("WHATSAPP_TOKEN or WHATSAPP_PHONE_NUMBER_ID is not set in .env")
 
-        payload = {
-            "messaging_product": "whatsapp",
-            "recipient_type": "individual",
-            "to": to,
-            "type": "text",
-            "text": {"preview_url": False, "body": body},
-        }
+        payload = {"messaging_product": "whatsapp", "recipient_type": "individual", "to": to, **message}
         try:
             async with httpx.AsyncClient(transport=self._transport, timeout=REQUEST_TIMEOUT_SECONDS) as http:
                 response = await http.post(self._messages_url, json=payload, headers=self._headers())
@@ -72,7 +99,8 @@ class WhatsAppClient:
         if response.status_code == 401:
             raise WhatsAppSendError(_rejected_token_message(response))
         if response.is_error:
-            raise WhatsAppSendError(f"WhatsApp API returned {response.status_code}: {response.text}")
+            hint = f" {refused_hint}" if refused_hint else ""
+            raise WhatsAppSendError(f"WhatsApp API returned {response.status_code}: {response.text}{hint}")
         try:
             return response.json()["messages"][0]["id"]
         except (ValueError, KeyError, IndexError, TypeError) as exc:

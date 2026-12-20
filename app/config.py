@@ -39,6 +39,15 @@ class Settings(BaseSettings):
     llm_model: str = "gemini-3.5-flash-lite"
     llm_timeout_seconds: float = 20.0
 
+    # Restaurant side order alerts, used only by app/notify. The WhatsApp numbers that are told about each
+    # new order, country code first (for example 923001234567), separated by commas. Left empty, no
+    # alerts are sent.
+    order_alert_numbers: str = ""
+    # The message template Meta approved for order alerts. Left empty, alerts go out as plain text, which
+    # WhatsApp delivers only to a number that messaged the bot in the last 24 hours.
+    order_alert_template: str = ""
+    order_alert_template_language: str = "en"
+
     # Session store, used only by app/session. Left empty, sessions are kept in process memory.
     redis_url: str = ""
     # A customer's cart and recent messages are forgotten after this long without a message.
