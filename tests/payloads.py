@@ -19,6 +19,17 @@ def media_message(message_type: str, message_id: str = "wamid.MEDIA1", sender: s
     }
 
 
+def voice_message(message_id: str = "wamid.VOICE1", sender: str = SENDER, media_id: str = "MEDIA_ID") -> dict:
+    """A voice note recorded in WhatsApp, as Meta sends it: the file is downloaded by its id."""
+    return {
+        "from": sender,
+        "id": message_id,
+        "timestamp": "1763700000",
+        "type": "audio",
+        "audio": {"mime_type": "audio/ogg; codecs=opus", "sha256": "abc=", "id": media_id, "voice": True},
+    }
+
+
 def reaction_message(message_id: str = "wamid.REACT1", sender: str = SENDER) -> dict:
     return {
         "from": sender,

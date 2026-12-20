@@ -12,6 +12,7 @@ Run from the project root:
     python -m scripts.ask --delay 8                          (pause between messages, for the free tier rate limit)
     python -m scripts.ask "2 full biryani" "aur ek raita"    (your own messages, as one conversation)
     python -m scripts.ask --place-orders "1 raita" "yes"     (really take the stock and record the order)
+    python -m scripts.ask @order.ogg "yes"                   (a message starting with @ is a voice note, read from that file)
 """
 
 import argparse
@@ -20,10 +21,12 @@ import logging
 import sys
 import time
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from app.agent.router import IntentRouter
 from app.config import get_settings
+from app.models.media import MediaDownloadError, MediaFile, MediaTooLargeError
 from app.models.message import IncomingMessage
 from app.nlp.intent_classifier import IntentClassifier
 from app.nlp.llm import GeminiLLM
@@ -33,6 +36,7 @@ from app.session.store import InMemorySessionStore
 from app.sheets.google_source import get_google_sheets_store
 from app.sheets.menu import get_menu_repository
 from app.sheets.orders import OrderBook, restaurant_timezone
+from app.voice.transcriber import VoiceTranscriber
 
 SAMPLES = [
     "what's on the menu",
@@ -86,6 +90,32 @@ CONVERSATIONS = [
         ("yes", "not a confirmation, since nothing was read back: no order is confirmed"),
     ],
 ]
+
+
+# Audio types by file extension, for voice notes read from files. WhatsApp voice notes are Ogg Opus.
+AUDIO_TYPES = {
+    ".ogg": "audio/ogg",
+    ".opus": "audio/ogg",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".flac": "audio/flac",
+}
+
+
+class LocalVoiceNotes:
+    """Serves voice notes from files, where the live bot downloads them from WhatsApp. The media id is the path."""
+
+    async def download_media(self, media_id: str, max_bytes: int) -> MediaFile:
+        path = Path(media_id)
+        try:
+            content = path.read_bytes()
+        except OSError as exc:
+            raise MediaDownloadError(f"Could not read {path}: {exc}") from exc
+        if len(content) > max_bytes:
+            raise MediaTooLargeError(f"{path} is {len(content):,} bytes, over the limit of {max_bytes:,}")
+        return MediaFile(content=content, mime_type=AUDIO_TYPES.get(path.suffix.lower(), "application/octet-stream"))
 
 
 class DryRunStore:
@@ -151,6 +181,7 @@ async def main() -> int:
         OrderExtractor(llm, settings.restaurant_name),
         InMemorySessionStore(settings.session_ttl_seconds),
         orders,
+        VoiceTranscriber(LocalVoiceNotes(), llm),
         settings.restaurant_name,
     )
 
@@ -165,10 +196,16 @@ async def main() -> int:
         if number == 1 or sender != samples[number - 2][0]:
             if len(conversations) > 1 and any(len(conversation) > 1 for conversation in conversations):
                 print(f"\n===== Conversation with customer {sender} =====")
-        message = IncomingMessage(
-            message_id=f"local.{number}", sender=sender, message_type="text", text=text, timestamp=int(time.time())
-        )
-        print(f"\n[{number}] Customer: {text}")
+        if text.startswith("@"):
+            message = IncomingMessage(
+                message_id=f"local.{number}", sender=sender, message_type="audio", media_id=text[1:], timestamp=int(time.time())
+            )
+            print(f"\n[{number}] Customer sends the voice note {text[1:]}")
+        else:
+            message = IncomingMessage(
+                message_id=f"local.{number}", sender=sender, message_type="text", text=text, timestamp=int(time.time())
+            )
+            print(f"\n[{number}] Customer: {text}")
         if expected:
             print(f"    Expected: {expected}")
         started = time.perf_counter()

@@ -5,7 +5,16 @@ import pytest
 
 from app.webhook.parser import extract_messages
 from app.webhook.security import is_valid_signature
-from tests.payloads import PHONE_NUMBER_ID, SENDER, media_message, messages_payload, status_payload, text_message
+from tests.payloads import (
+    PHONE_NUMBER_ID,
+    SENDER,
+    media_message,
+    messages_payload,
+    reaction_message,
+    status_payload,
+    text_message,
+    voice_message,
+)
 
 # Payload parsing
 
@@ -20,10 +29,32 @@ def test_text_message_is_parsed():
     assert message.timestamp == 1763700000
 
 
-def test_non_text_message_is_parsed_without_text():
-    [message] = extract_messages(messages_payload(media_message("audio")))
+def test_voice_note_is_parsed_with_its_media_id():
+    [message] = extract_messages(messages_payload(voice_message(media_id="1234567890")))
     assert message.message_type == "audio"
     assert message.text is None
+    assert message.media_id == "1234567890"
+    assert message.media_mime_type == "audio/ogg; codecs=opus"
+
+
+def test_other_media_is_parsed_with_its_media_id_and_no_text():
+    [message] = extract_messages(messages_payload(media_message("image")))
+    assert message.message_type == "image"
+    assert message.text is None
+    assert message.media_id == "MEDIA_ID"
+
+
+def test_text_and_reaction_have_no_media_id():
+    messages = extract_messages(messages_payload(text_message(), reaction_message()))
+    assert [message.media_id for message in messages] == [None, None]
+
+
+def test_audio_message_without_its_media_part_is_still_parsed():
+    raw = voice_message()
+    del raw["audio"]
+    [message] = extract_messages(messages_payload(raw))
+    assert message.message_type == "audio"
+    assert message.media_id is None
 
 
 def test_status_updates_produce_no_messages():

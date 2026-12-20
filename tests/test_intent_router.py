@@ -24,6 +24,7 @@ from app.models.order import (
     QuotedLine,
 )
 from app.models.session import CartLine, Session, Speaker, Stage
+from app.models.voice import Transcript, TranscriptOutcome
 from app.nlp.menu_answers import MenuAnswerer
 from app.nlp.order_extractor import OrderExtractor
 from app.session.store import InMemorySessionStore, SessionError
@@ -134,6 +135,20 @@ def placed_result(quote, customer_phone=PHONE, customer_name=None, problem=None)
     return PlaceResult(outcome=PlaceOutcome.PLACED, order=placed, problem=problem)
 
 
+class FakeTranscriber:
+    """Hears every voice note as the given transcript, and records what it was given."""
+
+    def __init__(self, transcript: Transcript | str = "2 full chicken biryani bhej do") -> None:
+        if isinstance(transcript, str):
+            transcript = Transcript(outcome=TranscriptOutcome.HEARD, text=transcript)
+        self.transcript = transcript
+        self.calls: list[str | None] = []
+
+    async def transcribe(self, media_id):
+        self.calls.append(media_id)
+        return self.transcript
+
+
 class BrokenStore(InMemorySessionStore):
     """Fails like Redis that is not running, at the given step."""
 
@@ -163,7 +178,9 @@ def message(text: str | None = "hello", message_type: str = "text", sender: str 
     )
 
 
-def make_router(classifier=None, menu=None, answerer=None, extractor=None, sessions=None, restaurant_name: str = "", orders=None):
+def make_router(
+    classifier=None, menu=None, answerer=None, extractor=None, sessions=None, restaurant_name: str = "", orders=None, voice=None
+):
     return IntentRouter(
         classifier or FakeClassifier(),
         menu or FakeMenu(),
@@ -171,12 +188,15 @@ def make_router(classifier=None, menu=None, answerer=None, extractor=None, sessi
         extractor or FakeExtractor(),
         sessions if sessions is not None else InMemorySessionStore(ttl_seconds=60),
         orders or FakeOrderBook(),
+        voice or FakeTranscriber(),
         restaurant_name,
     )
 
 
-def reply_to(msg, classifier=None, menu=None, answerer=None, extractor=None, sessions=None, restaurant_name: str = "", orders=None):
-    router = make_router(classifier, menu, answerer, extractor, sessions, restaurant_name, orders)
+def reply_to(
+    msg, classifier=None, menu=None, answerer=None, extractor=None, sessions=None, restaurant_name: str = "", orders=None, voice=None
+):
+    router = make_router(classifier, menu, answerer, extractor, sessions, restaurant_name, orders, voice)
     return asyncio.run(router.reply_to(msg))
 
 
@@ -196,13 +216,14 @@ def stored(sessions: InMemorySessionStore) -> Session:
 # Messages the classifier never sees
 
 
-@pytest.mark.parametrize(("text", "message_type"), [(None, "audio"), (None, "image"), ("", "text"), ("  \n", "text")])
+@pytest.mark.parametrize(("text", "message_type"), [(None, "image"), (None, "video"), ("", "text"), ("  \n", "text")])
 def test_message_without_text_asks_the_customer_to_type(text, message_type):
-    classifier = FakeClassifier()
-    reply = reply_to(message(text, message_type), classifier=classifier)
+    classifier, voice = FakeClassifier(), FakeTranscriber()
+    reply = reply_to(message(text, message_type), classifier=classifier, voice=voice)
     assert reply.text == router_module.NOT_TEXT_REPLY
     assert not reply.needs_handoff
     assert classifier.texts == []
+    assert voice.calls == []
 
 
 def test_classifier_gets_the_trimmed_text():
@@ -448,12 +469,12 @@ def test_every_message_and_reply_is_remembered():
     sessions = InMemorySessionStore(ttl_seconds=60)
     router = make_router(classifier=FakeClassifier(Intent.SMALL_TALK), sessions=sessions)
     chat(router, "shukriya")
-    asyncio.run(router.reply_to(message(None, "audio")))
+    asyncio.run(router.reply_to(message(None, "image")))
     history = [(turn.speaker, turn.text) for turn in stored(sessions).history]
     assert history == [
         (Speaker.CUSTOMER, "shukriya"),
         (Speaker.BOT, router_module.SMALL_TALK_REPLY),
-        (Speaker.CUSTOMER, "[audio message]"),
+        (Speaker.CUSTOMER, "[image message]"),
         (Speaker.BOT, router_module.NOT_TEXT_REPLY),
     ]
 
@@ -736,6 +757,145 @@ def test_two_customers_confirming_at_once_cannot_both_take_the_last_stock():
     assert "Mutton Karahi (Full): only 1 left, so I took it out of your order." in read_back[0].text
     assert storage.stock("KAR-MUT-F") == 1
     assert len(storage.orders) == 2
+
+
+# Voice notes: written down, then handled exactly like the same words typed
+
+
+def voice_note(media_id: str | None = "MEDIA_1", sender: str = PHONE) -> IncomingMessage:
+    return IncomingMessage(
+        message_id="wamid.V1",
+        sender=sender,
+        message_type="audio",
+        media_id=media_id,
+        media_mime_type="audio/ogg; codecs=opus",
+        timestamp=1763700000,
+    )
+
+
+def test_voice_note_is_classified_and_answered_from_its_words():
+    classifier, answerer, voice = FakeClassifier(Intent.PRICE_QUERY), FakeAnswerer(), FakeTranscriber("raita kitne ka hai?")
+    reply = reply_to(voice_note(), classifier=classifier, answerer=answerer, voice=voice)
+    assert reply.text == "Raita is Rs 80."
+    assert classifier.texts == ["raita kitne ka hai?"]
+    assert answerer.calls[0][0] == "raita kitne ka hai?"
+    assert voice.calls == ["MEDIA_1"]
+
+
+def test_spoken_order_gets_the_same_readback_as_the_typed_order():
+    typed = reply_to(message("2 full chicken biryani bhej do"), classifier=FakeClassifier(Intent.ORDER_INTENT))
+    extractor = FakeExtractor()
+    spoken = reply_to(
+        voice_note(),
+        classifier=FakeClassifier(Intent.ORDER_INTENT),
+        extractor=extractor,
+        voice=FakeTranscriber("2 full chicken biryani bhej do"),
+    )
+    assert spoken == typed
+    assert "*Total: Rs 1,700*" in spoken.text
+    assert extractor.calls[0][0] == "2 full chicken biryani bhej do"
+
+
+def test_spoken_order_then_typed_yes_places_it():
+    orders = FakeOrderBook()
+    router = ordered_then(Intent.ORDER_CONFIRMATION, orders=orders, voice=FakeTranscriber("2 full chicken biryani bhej do"))
+
+    async def main():
+        return [await router.reply_to(voice_note()), await router.reply_to(message("yes"))]
+
+    readback, yes = asyncio.run(main())
+    assert "*Total: Rs 1,700*" in readback.text
+    assert yes.text.startswith(CONFIRMED_INTRO)
+    assert len(orders.calls) == 1
+
+
+def test_spoken_yes_places_the_order_read_back():
+    classifier, orders = FakeClassifier(Intent.ORDER_INTENT, Intent.ORDER_CONFIRMATION), FakeOrderBook()
+    router = make_router(classifier=classifier, orders=orders, voice=FakeTranscriber("haan ji confirm kar dein"))
+
+    async def main():
+        return [await router.reply_to(message("2 full chicken biryani")), await router.reply_to(voice_note())]
+
+    _, yes = asyncio.run(main())
+    assert yes.text.startswith(CONFIRMED_INTRO)
+    assert classifier.texts == ["2 full chicken biryani", "haan ji confirm kar dein"]
+    assert len(orders.calls) == 1
+
+
+def test_voice_note_is_remembered_as_its_words():
+    sessions = InMemorySessionStore(ttl_seconds=60)
+    router = make_router(classifier=FakeClassifier(Intent.SMALL_TALK), sessions=sessions, voice=FakeTranscriber("shukriya bhai"))
+    asyncio.run(router.reply_to(voice_note()))
+    history = [(turn.speaker, turn.text) for turn in stored(sessions).history]
+    assert history == [(Speaker.CUSTOMER, "shukriya bhai"), (Speaker.BOT, router_module.SMALL_TALK_REPLY)]
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected"),
+    [
+        (TranscriptOutcome.UNCLEAR, router_module.VOICE_UNCLEAR_REPLY),
+        (TranscriptOutcome.TOO_LONG, router_module.VOICE_TOO_LONG_REPLY),
+        (TranscriptOutcome.FAILED, router_module.VOICE_FAILED_REPLY),
+    ],
+)
+def test_voice_note_that_cannot_be_acted_on_goes_to_a_person_without_guessing(outcome, expected):
+    classifier, extractor = FakeClassifier(Intent.ORDER_INTENT), FakeExtractor()
+    voice = FakeTranscriber(Transcript(outcome=outcome, text="2 ... biryani", reason="background noise"))
+    reply = reply_to(voice_note(), classifier=classifier, extractor=extractor, voice=voice)
+    assert reply.text == expected
+    assert reply.needs_handoff
+    assert "background noise" in reply.handoff_reason
+    assert classifier.texts == []
+    assert extractor.calls == []
+
+
+def test_voice_note_that_cannot_be_acted_on_is_remembered_as_a_voice_note():
+    sessions = InMemorySessionStore(ttl_seconds=60)
+    voice = FakeTranscriber(Transcript(outcome=TranscriptOutcome.UNCLEAR, reason="No speech could be made out"))
+    asyncio.run(make_router(sessions=sessions, voice=voice).reply_to(voice_note()))
+    history = [(turn.speaker, turn.text) for turn in stored(sessions).history]
+    assert history == [(Speaker.CUSTOMER, "[audio message]"), (Speaker.BOT, router_module.VOICE_UNCLEAR_REPLY)]
+
+
+def test_yes_after_a_voice_note_that_was_not_understood_reads_the_order_back_first():
+    orders = FakeOrderBook()
+    voice = FakeTranscriber(Transcript(outcome=TranscriptOutcome.UNCLEAR, reason="No speech could be made out"))
+    router = ordered_then(Intent.ORDER_CONFIRMATION, orders=orders, voice=voice)
+
+    async def main():
+        await router.reply_to(message("2 full chicken biryani"))
+        await router.reply_to(voice_note())
+        return await router.reply_to(message("yes"))
+
+    yes = asyncio.run(main())
+    assert yes.text.startswith(router_module.CHECK_BEFORE_CONFIRMING)
+    assert orders.calls == []
+
+
+def test_voice_note_is_written_down_once_when_the_store_is_down():
+    voice = FakeTranscriber("raita kitne ka hai?")
+    reply = reply_to(voice_note(), classifier=FakeClassifier(Intent.PRICE_QUERY), sessions=BrokenStore(), voice=voice)
+    assert reply.text == "Raita is Rs 80."
+    assert len(voice.calls) == 1
+
+
+class SlowTranscriber(FakeTranscriber):
+    async def transcribe(self, media_id):
+        await asyncio.sleep(0.05)
+        return await super().transcribe(media_id)
+
+
+def test_voice_note_is_answered_before_a_message_sent_after_it():
+    # The voice note takes a while to write down. A message sent just after it must wait its turn,
+    # so "biryani 3 kar do" cannot be applied before the order it changes.
+    classifier = FakeClassifier(Intent.ORDER_INTENT)
+    router = make_router(classifier=classifier, voice=SlowTranscriber("2 full chicken biryani"))
+
+    async def main():
+        await asyncio.gather(router.reply_to(voice_note()), router.reply_to(message("biryani 3 kar do")))
+
+    asyncio.run(main())
+    assert classifier.texts == ["2 full chicken biryani", "biryani 3 kar do"]
 
 
 # When the session store is down

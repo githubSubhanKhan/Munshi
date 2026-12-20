@@ -12,7 +12,7 @@ from app.agent.router import IntentRouter, get_intent_router
 from app.config import Settings, get_settings
 from app.models.message import IncomingMessage
 from app.session.store import SessionError, SessionStore, get_session_store
-from app.webhook.client import WhatsAppClient, WhatsAppSendError, split_text
+from app.webhook.client import WhatsAppClient, WhatsAppSendError, split_text, whatsapp_client
 from app.webhook.parser import extract_messages
 from app.webhook.security import is_valid_signature
 
@@ -33,11 +33,7 @@ LOGGED_REPLY_CHARS = 300
 
 
 def get_whatsapp_client(settings: Annotated[Settings, Depends(get_settings)]) -> WhatsAppClient:
-    return WhatsAppClient(
-        settings.whatsapp_token,
-        settings.whatsapp_phone_number_id,
-        settings.whatsapp_api_version,
-    )
+    return whatsapp_client(settings)
 
 
 @router.get("/webhook")

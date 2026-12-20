@@ -11,8 +11,8 @@ Read order for a new session: `CLAUDE.md` first, then `CHECKPOINTS.md` to see wh
 ## Tech stack
 
 * Backend: Python, FastAPI
-* LLM: Google Gemini via the `google-genai` SDK (used for intent classification, RAG answers, and structured order extraction)
-* Voice transcription: OpenAI Whisper API
+* LLM: Google Gemini via the `google-genai` SDK (used for intent classification, RAG answers, structured order extraction, and voice note transcription)
+* Voice transcription: Google Gemini, with the same model and API key as the rest of the language work (it listens to the voice note directly, so no separate speech to text service is needed)
 * Data store: Google Sheets (via `gspread`) for version 1, with a planned migration to PostgreSQL once there is a real pilot
 * Session and cart state: Redis
 * Messaging channel: Meta WhatsApp Cloud API (free tier, test number)
@@ -31,7 +31,7 @@ Munshi/
     nlp/                    Intent classification, RAG answers, order extraction
     sheets/                 Google Sheets connector (menu, pricing, stock, orders)
     session/                Redis backed session and cart state
-    voice/                  Voice note download and transcription
+    voice/                  Voice note transcription (the download itself is in webhook/)
     models/                 Pydantic models for messages, orders, menu items
     notify/                 Restaurant side order notifications
   scripts/                  Developer scripts, run as modules (python -m scripts.show_menu)
@@ -61,9 +61,8 @@ Munshi/
    * `WHATSAPP_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_VERIFY_TOKEN`, `WHATSAPP_APP_SECRET`
    * `GOOGLE_SHEETS_CREDENTIALS_PATH` (the service account JSON, kept in `credentials/`), `GOOGLE_SHEET_ID`. Share the sheet with the service account as Editor, since confirmed orders change the stock and add a row to the `Orders` tab (created by the app the first time an order is placed).
    * `RESTAURANT_TIMEZONE` (optional, the time zone order times are written in, `Asia/Karachi` by default)
-   * `LLM_API_KEY` (Google Gemini API key)
+   * `LLM_API_KEY` (Google Gemini API key, also used to transcribe voice notes)
    * `RESTAURANT_NAME` (optional, shown in the greeting and the menu)
-   * `WHISPER_API_KEY` (OpenAI API key)
    * `REDIS_URL` (Redis for carts and conversation memory, for example `redis://localhost:6379/0`. On Ubuntu, install Redis with `sudo apt install redis-server`.)
 
 3. Run the app locally.

@@ -4,6 +4,7 @@ import json
 import httpx
 import pytest
 
+from app.models.media import MediaDownloadError, MediaTooLargeError
 from app.webhook.client import MAX_TEXT_CHARS, WhatsAppClient, WhatsAppSendError, split_text
 
 
@@ -78,6 +79,120 @@ def test_missing_config_fails_without_calling_the_api(token, phone_number_id):
 
     with pytest.raises(WhatsAppSendError, match="not set"):
         asyncio.run(make_client(handler, token, phone_number_id).send_text("923001234567", "Hello"))
+
+
+# Downloading media (voice notes)
+
+MEDIA_URL = "https://lookaside.fbsbx.com/whatsapp_business/attachments/?mid=MEDIA_ID&ext=1&hash=abc"
+VOICE_BYTES = b"OggS" + b"\x00" * 2000
+
+
+def media_api(
+    details: dict | None = None,
+    file_status: int = 200,
+    content: bytes = VOICE_BYTES,
+    details_status: int = 200,
+    seen: list | None = None,
+):
+    """A fake Graph API: the media details at /v27.0/MEDIA_ID, and the file itself at MEDIA_URL."""
+    details = details if details is not None else {
+        "messaging_product": "whatsapp",
+        "url": MEDIA_URL,
+        "mime_type": "audio/ogg; codecs=opus",
+        "sha256": "abc",
+        "file_size": len(content),
+        "id": "MEDIA_ID",
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if seen is not None:
+            seen.append(request)
+        if str(request.url) == "https://graph.facebook.com/v27.0/MEDIA_ID":
+            return httpx.Response(details_status, json=details)
+        if str(request.url) == MEDIA_URL:
+            return httpx.Response(file_status, content=content, headers={"content-type": "audio/ogg"})
+        return httpx.Response(404, text=f"unexpected request {request.url}")
+
+    return handler
+
+
+def download(handler, max_bytes: int = 10_000, token: str = "test-token"):
+    return asyncio.run(make_client(handler, token).download_media("MEDIA_ID", max_bytes))
+
+
+def test_media_is_found_then_downloaded_with_the_token():
+    seen: list[httpx.Request] = []
+    media = download(media_api(seen=seen))
+    assert media.content == VOICE_BYTES
+    assert media.mime_type == "audio/ogg; codecs=opus"
+    assert [(request.method, str(request.url)) for request in seen] == [
+        ("GET", "https://graph.facebook.com/v27.0/MEDIA_ID"),
+        ("GET", MEDIA_URL),
+    ]
+    assert all(request.headers["Authorization"] == "Bearer test-token" for request in seen)
+
+
+def test_media_type_falls_back_to_the_downloads_content_type():
+    details = {"url": MEDIA_URL, "id": "MEDIA_ID"}
+    assert download(media_api(details)).mime_type == "audio/ogg"
+
+
+def test_media_larger_than_allowed_is_not_downloaded():
+    seen: list[httpx.Request] = []
+    with pytest.raises(MediaTooLargeError, match="2,004 bytes"):
+        download(media_api(seen=seen), max_bytes=1000)
+    assert len(seen) == 1
+
+
+def test_media_without_a_size_is_stopped_once_it_passes_the_limit():
+    details = {"url": MEDIA_URL, "mime_type": "audio/ogg", "id": "MEDIA_ID"}
+    with pytest.raises(MediaTooLargeError):
+        download(media_api(details), max_bytes=1000)
+
+
+def test_rejected_token_while_finding_media_names_the_setting():
+    def handler(request):
+        return httpx.Response(401, json={"error": {"message": "Error validating access token", "code": 190}})
+
+    with pytest.raises(MediaDownloadError, match="WHATSAPP_TOKEN") as error:
+        download(handler)
+    assert "Error validating access token" in str(error.value)
+
+
+def test_unknown_media_id_is_a_download_error():
+    with pytest.raises(MediaDownloadError, match="find the media file.*400"):
+        download(media_api({"error": {"message": "Invalid media id"}}, details_status=400))
+
+
+def test_failed_file_download_is_a_download_error():
+    with pytest.raises(MediaDownloadError, match="download the media file.*404"):
+        download(media_api(file_status=404, content=b"Not found"))
+
+
+def test_media_details_without_a_link_are_a_download_error():
+    with pytest.raises(MediaDownloadError, match="Unexpected WhatsApp media details"):
+        download(media_api({"id": "MEDIA_ID"}))
+
+
+def test_empty_file_is_a_download_error():
+    with pytest.raises(MediaDownloadError, match="empty"):
+        download(media_api(content=b""))
+
+
+def test_network_failure_while_downloading_is_a_download_error():
+    def handler(request):
+        raise httpx.ConnectError("connection refused")
+
+    with pytest.raises(MediaDownloadError, match="Could not reach"):
+        download(handler)
+
+
+def test_missing_token_fails_without_calling_the_api():
+    def handler(request):
+        raise AssertionError("the API should not be called")
+
+    with pytest.raises(MediaDownloadError, match="WHATSAPP_TOKEN is not set"):
+        download(handler, token="")
 
 
 # Splitting long replies

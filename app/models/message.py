@@ -12,5 +12,9 @@ class IncomingMessage(BaseModel):
     message_type: str
     # Set for text messages only.
     text: str | None = None
+    # Set for media messages (a voice note, an image, and so on): the id WhatsApp downloads the file by.
+    media_id: str | None = None
+    # The media file's type as WhatsApp reports it, for example "audio/ogg; codecs=opus".
+    media_mime_type: str | None = None
     # Unix seconds, as sent by WhatsApp.
     timestamp: int

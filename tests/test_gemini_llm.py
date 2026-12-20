@@ -7,7 +7,8 @@ import pytest
 from google.genai import errors
 from pydantic import BaseModel
 
-from app.nlp.llm import GeminiLLM, LLMError
+from app.models.media import MediaFile
+from app.nlp.llm import GeminiLLM, LLMError, gemini_audio_type
 
 
 class Answer(BaseModel):
@@ -52,6 +53,29 @@ def test_parsed_reply_is_returned_and_request_uses_structured_output():
     assert config.system_instruction == "sys"
     assert config.response_mime_type == "application/json"
     assert config.response_schema is Answer
+
+
+def test_audio_is_sent_before_the_prompt_as_gemini_names_its_type():
+    llm, models = make_llm(SimpleNamespace(parsed=Answer(value="ok"), text='{"value":"ok"}'))
+    audio = MediaFile(content=b"OggS voice", mime_type="audio/ogg; codecs=opus")
+    assert asyncio.run(llm.generate(system="sys", prompt="hello", schema=Answer, audio=audio)) == Answer(value="ok")
+    [part, prompt] = models.kwargs["contents"]
+    assert part.inline_data.data == b"OggS voice"
+    assert part.inline_data.mime_type == "audio/ogg"
+    assert prompt == "hello"
+
+
+@pytest.mark.parametrize(
+    "mime_type, expected",
+    [
+        ("audio/ogg; codecs=opus", "audio/ogg"),
+        ("audio/mpeg", "audio/mp3"),
+        ("Audio/AAC", "audio/aac"),
+        ("audio/wav", "audio/wav"),
+    ],
+)
+def test_audio_types_are_named_as_gemini_names_them(mime_type, expected):
+    assert gemini_audio_type(mime_type) == expected
 
 
 def test_missing_api_key_fails_without_calling_the_api():

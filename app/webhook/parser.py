@@ -7,6 +7,9 @@ from app.models.message import IncomingMessage
 
 logger = logging.getLogger(__name__)
 
+# Message types that carry a file, which WhatsApp sends as a media id to download.
+MEDIA_MESSAGE_TYPES = {"audio", "image", "video", "document", "sticker"}
+
 
 def extract_messages(payload: Any, phone_number_id: str | None = None) -> list[IncomingMessage]:
     """Return the customer messages in a webhook payload.
@@ -49,12 +52,18 @@ def _parse_message(raw: dict, names: dict) -> IncomingMessage | None:
     try:
         message_type = raw["type"]
         text = raw["text"]["body"] if message_type == "text" else None
+        # A voice note arrives as {"type": "audio", "audio": {"id": ..., "mime_type": ..., "voice": true}},
+        # and other media the same way under their own type. The file itself is downloaded by its id.
+        media = raw.get(message_type) if message_type in MEDIA_MESSAGE_TYPES else None
+        media = media if isinstance(media, dict) else {}
         return IncomingMessage(
             message_id=raw["id"],
             sender=raw["from"],
             sender_name=names.get(raw["from"]),
             message_type=message_type,
             text=text,
+            media_id=media.get("id"),
+            media_mime_type=media.get("mime_type"),
             timestamp=int(raw["timestamp"]),
         )
     except (KeyError, TypeError, ValueError):

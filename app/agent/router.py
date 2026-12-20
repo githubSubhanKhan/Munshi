@@ -4,6 +4,9 @@ Each customer has a session (app/session) holding their cart, the conversation s
 recent messages, so follow ups work: "aur ek raita", "biryani 3 kar do", "raita hata do", or
 "chicken full" in answer to "which biryani?". One customer's messages are handled one at a time.
 
+A voice note is written down first (app/voice), and its words then go through exactly the same
+steps as the same words typed. One that cannot be made out is passed to a person, never guessed at.
+
 Menu, price and stock questions are answered from the live menu. Orders and changes to them update
 the cart, and every change is answered with the whole order read back with a total. A YES counts
 only straight after such a readback, and places exactly the order read back: its stock is taken
@@ -36,6 +39,7 @@ from app.models.message import IncomingMessage
 from app.models.order import ExtractedOrder, PlaceOutcome, QuotedLine
 from app.models.reply import Reply
 from app.models.session import Session, Speaker, Stage, Turn
+from app.models.voice import TranscriptOutcome
 from app.nlp.intent_classifier import IntentClassifier, get_intent_classifier
 from app.nlp.menu_answers import MenuAnswerer, get_menu_answerer
 from app.nlp.order_extractor import OrderExtractor, get_order_extractor
@@ -43,15 +47,21 @@ from app.session.store import SessionError, SessionStore, get_session_store
 from app.sheets.errors import MenuError
 from app.sheets.menu import MenuRepository, get_menu_repository
 from app.sheets.orders import OrderBook, get_order_book
+from app.voice.transcriber import VoiceTranscriber, get_voice_transcriber
 
 logger = logging.getLogger(__name__)
 
 MENU_INTENTS = {Intent.MENU_QUERY, Intent.PRICE_QUERY, Intent.STOCK_QUERY}
 # Adding to an order and changing it both go through the same extraction, which sees the cart.
 ORDER_CHANGE_INTENTS = {Intent.ORDER_INTENT, Intent.ORDER_MODIFICATION}
+# WhatsApp sends voice notes, and audio files a customer forwards, as "audio".
+VOICE_MESSAGE_TYPES = {"audio"}
 
 TEAM_WILL_REPLY = "A member of our team will reply to you here shortly."
-NOT_TEXT_REPLY = "Sorry, I can only read text messages for now. Please type your question."
+NOT_TEXT_REPLY = "Sorry, I can only read text and voice messages for now. Please type your question."
+VOICE_UNCLEAR_REPLY = "Sorry, I could not make out your voice note. Could you send it again, or type your message?"
+VOICE_TOO_LONG_REPLY = "Sorry, your voice note is too long for me. Could you send a shorter one, or type your message?"
+VOICE_FAILED_REPLY = f"Sorry, I could not listen to your voice note just now. {TEAM_WILL_REPLY}"
 NOT_UNDERSTOOD_REPLY = f"Sorry, I did not quite get that. {TEAM_WILL_REPLY}"
 ORDER_NOT_UNDERSTOOD_REPLY = f"Sorry, I could not follow that change to your order. {TEAM_WILL_REPLY}"
 ORDERING_UNAVAILABLE_REPLY = f"Sorry, I cannot take orders right now. {TEAM_WILL_REPLY}"
@@ -82,6 +92,7 @@ class IntentRouter:
         extractor: OrderExtractor,
         sessions: SessionStore,
         orders: OrderBook,
+        voice: VoiceTranscriber,
         restaurant_name: str = "",
     ) -> None:
         self._classifier = classifier
@@ -90,21 +101,28 @@ class IntentRouter:
         self._extractor = extractor
         self._sessions = sessions
         self._orders = orders
+        self._voice = voice
         self._restaurant_name = restaurant_name
 
     async def reply_to(self, message: IncomingMessage) -> Reply:
         """The reply to one customer message. Never raises for a failure it knows about."""
+        heard: str | Reply | None = None
         try:
             async with self._sessions.lock(message.sender):
                 session = await self._sessions.load(message.sender)
-                reply = await self._route(message, session)
-                session.remember(Speaker.CUSTOMER, message.text or f"[{message.message_type} message]")
+                # Inside the lock, so a voice note is answered before a message the customer sent after it.
+                heard = await self._hear(message)
+                reply = await self._route(message, heard, session)
+                said = heard if isinstance(heard, str) else message.text or f"[{message.message_type} message]"
+                session.remember(Speaker.CUSTOMER, said)
                 session.remember(Speaker.BOT, reply.text)
                 await self._save(session)
         except SessionError as exc:
             # Raised only while taking the lock or loading, before anything was handled.
             logger.error("Session store unavailable, answering message %s without memory: %s", message.message_id, exc)
-            reply = await self._route(message, None)
+            if heard is None:
+                heard = await self._hear(message)
+            reply = await self._route(message, heard, None)
         if reply.needs_handoff:
             logger.warning(
                 "HANDOFF needed for message %s from %s: %s", message.message_id, message.sender, reply.handoff_reason
@@ -118,8 +136,32 @@ class IntentRouter:
             # The reply is still sent. The customer may have to repeat the change it made.
             logger.error("Could not save the session for %s: %s", session.phone, exc)
 
-    async def _route(self, message: IncomingMessage, session: Session | None) -> Reply:
-        """The reply to the message. session is None when the session store cannot be reached."""
+    async def _hear(self, message: IncomingMessage) -> str | Reply:
+        """The words of the message, typed or spoken, or the reply to send when it has none to act on."""
+        if message.message_type in VOICE_MESSAGE_TYPES:
+            return await self._listen(message)
+        text = (message.text or "").strip()
+        if message.message_type != "text" or not text:
+            return Reply(text=NOT_TEXT_REPLY)
+        return text
+
+    async def _listen(self, message: IncomingMessage) -> str | Reply:
+        """The words of a voice note, or the reply to send when they cannot be made out."""
+        transcript = await self._voice.transcribe(message.media_id)
+        if transcript.outcome is TranscriptOutcome.HEARD:
+            logger.info("Voice note %s heard as %r", message.message_id, transcript.text)
+            return transcript.text
+        if transcript.outcome is TranscriptOutcome.UNCLEAR:
+            text = VOICE_UNCLEAR_REPLY
+        elif transcript.outcome is TranscriptOutcome.TOO_LONG:
+            text = VOICE_TOO_LONG_REPLY
+        else:
+            text = VOICE_FAILED_REPLY
+        return Reply(text=text, handoff_reason=f"Voice note not understood: {transcript.reason}")
+
+    async def _route(self, message: IncomingMessage, heard: str | Reply, session: Session | None) -> Reply:
+        """The reply to the message, whose words are heard (or the reply to send if it has none).
+        session is None when the session store cannot be reached."""
         # The order a YES in this message would place: the one the bot's last message read back, if it did.
         quote: list[QuotedLine] = []
         if session is not None:
@@ -129,9 +171,9 @@ class IntentRouter:
             session.stage = Stage.ORDERING if session.cart else Stage.IDLE
             session.quote = []
 
-        text = (message.text or "").strip()
-        if message.message_type != "text" or not text:
-            return Reply(text=NOT_TEXT_REPLY)
+        if isinstance(heard, Reply):
+            return heard
+        text = heard
 
         history = session.history if session is not None else []
         result = await self._classifier.classify(text, history)
@@ -297,5 +339,6 @@ def get_intent_router() -> IntentRouter:
         get_order_extractor(),
         get_session_store(),
         get_order_book(),
+        get_voice_transcriber(),
         get_settings().restaurant_name,
     )
