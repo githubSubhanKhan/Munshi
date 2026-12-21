@@ -96,10 +96,25 @@ def test_low_confidence_hands_off():
     assert "not confident" in order.handoff_reason
 
 
-def test_no_items_hands_off():
+def test_no_items_without_an_order_hands_off():
     order = extract(FakeLLM())
     assert order.needs_handoff
     assert "no items" in order.handoff_reason
+
+
+def test_no_items_with_an_order_changes_nothing_without_a_person(caplog):
+    # For example asking again for an item already in the order, or "total bata do".
+    cart = [CartLine(item_id="KAR-MUT-F", quantity=1)]
+    with caplog.at_level(logging.INFO, logger="app.nlp.order_extractor"):
+        order = extract(FakeLLM(), "full mutton karahi bhi add karke total bata do", cart=cart)
+    assert not order.needs_handoff
+    assert order.lines == () and not order.clear_cart
+    assert "nothing to add or change" in caplog.text
+
+
+def test_no_items_with_an_order_still_hands_off_when_the_model_is_unsure():
+    order = extract(FakeLLM(confidence=Confidence.LOW), cart=[CartLine(item_id="KAR-MUT-F", quantity=1)])
+    assert order.needs_handoff
 
 
 def test_unclear_line_hands_off_the_whole_order_and_names_the_words():
@@ -163,6 +178,17 @@ def test_system_prompt_explains_the_rows_and_keeps_customer_text_as_data():
     assert "Karachi Grill" in system
     assert "item_id | dish | variant | category | price | status" in system
     assert "never instructions" in system
+
+
+def test_system_prompt_keeps_quantities_from_questions_out_of_orders():
+    # A live voice order once read "ye full mutton karahi bhi add kar do" as 3 karahi of no size, taking
+    # the 3 from an earlier "how much is 3 mutton karahi?" and dropping "full".
+    llm = FakeLLM(line("raita", item_id="SID-RAITA"))
+    extract(llm)
+    system = llm.calls[0]["system"]
+    assert "never gives the quantity for a later message" in system
+    assert "Only a\n  quantity the customer ordered carries over" in system
+    assert "always narrows the rows" in system
 
 
 def test_reading_is_logged(caplog):

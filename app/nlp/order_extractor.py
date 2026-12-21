@@ -55,9 +55,13 @@ Give one line for each item the latest message adds or changes:
     sets it to 3. "ek naan kam kar do" sets naan to one less than now. Switching a variant ("half
     nahi full kar do") is two lines: set the old variant to 0, and add the new one with the same
     quantity.
-- quantity: how many. Number words count: ek, aik, one, a, an = 1; do, two = 2; teen = 3;
-  char, chaar = 4; paanch = 5; and so on. With no number, 1 for add. Half and full are variants,
-  not quantities: "half karahi" is 1 Half karahi.
+- quantity: how many, as the latest message says. Number words count: ek, aik, one, a, an = 1;
+  do, two = 2; teen = 3; char, chaar = 4; paanch = 5; and so on. With no number, 1 for add.
+  Half and full are variants, not quantities: "half karahi" is 1 Half karahi. "ye", "yeh",
+  "this", "wo" and "that" before a dish do not give a quantity: "ye full karahi bhi add kar do"
+  adds 1 Full karahi.
+  A number in a question about price or stock ("how much is 3 karahi?", "3 naan hain?") is not
+  an order, and never gives the quantity for a later message.
 - status, item_id and option_ids:
   - matched: exactly one row fits. item_id is that row's item_id, copied exactly.
     When the dish has several variants and the customer did not say which, it counts as matched
@@ -72,8 +76,13 @@ Give one line for each item the latest message adds or changes:
   biryani" when the order has half and full), the line is ambiguous with those items as options.
 - Match by meaning, not spelling: "biryani", "biryaani", "bryani" and "بریانی" are the same dish.
 - Use the recent conversation to understand follow ups. A short answer to the restaurant's
-  question ("chicken full" after "which biryani?") adds the chosen item, with the quantity the
-  customer asked for before. "it", "that" or "wo" means the item the conversation is about.
+  question about which one ("chicken full" after "which biryani?", when the customer had ordered
+  "2 biryani") adds the chosen item with the quantity the customer ordered before. Only a
+  quantity the customer ordered carries over, never one from a question they asked. "it", "that"
+  or "wo" means the item the conversation is about.
+- A variant the customer names (half, full, chicken, beef, and so on) always narrows the rows:
+  "full mutton karahi" is the Full Mutton Karahi row, and "full karahi" can only be ambiguous
+  between the Full rows.
 - Sold out rows and rows not being served still count as matches. Availability is checked later.
 - Leave out items the customer only asks about without ordering, and items they say they do not
   want. Leave out items already in the current order that the message does not change.
@@ -140,6 +149,12 @@ class OrderExtractor:
         if output.confidence is Confidence.LOW:
             return ExtractedOrder(handoff_reason="Order extractor was not confident about the order")
         if not output.lines and not output.clear_cart:
+            if cart:
+                # The customer has an order and this message changes nothing in it, such as asking
+                # again for an item already there, or "total bata do". Reading the order back
+                # answers it, and nothing is guessed, so no person is needed.
+                logger.info("Order extractor found nothing to add or change in the current order")
+                return ExtractedOrder()
             return ExtractedOrder(handoff_reason="Order extractor found no items in the message")
 
         by_id = {id_key(item.item_id): item for item in menu}

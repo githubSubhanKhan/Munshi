@@ -406,6 +406,19 @@ def test_order_with_only_a_problem_asks_what_to_order_without_a_total():
     assert not reply.needs_handoff
 
 
+def test_message_that_changes_nothing_in_the_order_reads_it_back_as_it_is():
+    # "full mutton karahi bhi add karke total bill bata do" with the karahi already in the order once went
+    # to a person. The extractor now finds nothing to change, and the order is read back for a YES.
+    sessions = InMemorySessionStore(ttl_seconds=60)
+    extractor = FakeExtractor(order(matched("BIR-CHK-F", 2)), order())
+    router = make_router(classifier=FakeClassifier(Intent.ORDER_INTENT), extractor=extractor, sessions=sessions)
+    _, again = chat(router, "2 full chicken biryani", "biryani bhi add karke total bata do")
+    assert again.text.startswith(f"{router_module.NOTHING_CHANGED_NOTE}\n\nHere is your order:")
+    assert "• 2 x Chicken Biryani (Full): Rs 1,700" in again.text
+    assert not again.needs_handoff
+    assert stored(sessions).stage is Stage.AWAITING_CONFIRMATION
+
+
 def test_order_the_extractor_is_unsure_about_goes_to_a_person():
     extractor = FakeExtractor(ExtractedOrder(handoff_reason="Order extractor was not confident about the order"))
     reply = reply_to(message("wo wala de do"), classifier=FakeClassifier(Intent.ORDER_INTENT), extractor=extractor)

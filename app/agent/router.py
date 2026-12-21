@@ -81,6 +81,7 @@ PASSED_TO_TEAM_REPLY = f"I cannot answer that one myself, so I have passed it to
 MENU_UNAVAILABLE_REPLY = f"Sorry, I cannot check the menu right now. {TEAM_WILL_REPLY}"
 NOTHING_AVAILABLE_REPLY = f"Sorry, nothing on our menu is available right now. {TEAM_WILL_REPLY}"
 FOUND_ITEMS_INTRO = "Here is what I found on our menu:"
+NOTHING_CHANGED_NOTE = "• I did not find anything new to add or change in your order."
 MENU_FOOTER = "Ask me about any dish, its price, or whether it is available today."
 
 # A customer who opens with salam gets the reply to salam. Only changes the greeting's first words.
@@ -243,7 +244,11 @@ class IntentRouter:
         if extracted.clear_cart and not extracted.lines:
             session.stage = Stage.IDLE
             return Reply(text=ORDER_CANCELLED_REPLY if had_order else NO_ORDER_REPLY)
-        return self._read_back(session, menu, update.issues, update.open_question)
+        issues = update.issues
+        if not extracted.lines and not extracted.clear_cart:
+            # The extractor found nothing to change in the order the customer has, so it is read back as it is.
+            issues = [NOTHING_CHANGED_NOTE, *issues]
+        return self._read_back(session, menu, issues, update.open_question)
 
     async def _confirm(self, session: Session, quote: list[QuotedLine], customer_name: str | None) -> Reply:
         """A YES places the order only if the bot's last message read this exact order back.

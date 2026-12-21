@@ -378,8 +378,24 @@ Deviations and notes:
 * Changed from Phase 8: a voice note that could not be made out, or that is too long, is no longer a handoff. The customer is asked to send it again or type it, so there is nothing for a person to do yet, and many such notes are sent by mistake with no speech in them, which would make alerts noise. It is logged at INFO with the reason. A voice note that could not be downloaded or transcribed at all is still a handoff.
 * `CLAUDE.md` says not to start a phase while an earlier one is incomplete. The developer asked to start Phase 10 because the only thing left in Phase 9 is waiting for Meta to approve the `new_order_alert` template, which needs no code.
 
+### Step 2: order extractor follow ups (done 2026-12-21)
+
+The open issue from Phase 8: after "How much is 3 mutton karahi?", the live bot once read "Ye full mutton karahi bhi usi mein pichle wale order mein hi add kar do." as 3 Mutton Karahi of no size. And in the typed replay, asking again for a karahi already in the order went to a person ("Order extractor found no items in the message").
+
+Built:
+* `app/nlp/order_extractor.py`, prompt: the quantity comes from the latest message. A number in a question about price or stock is not an order and never gives the quantity for a later message. Only a quantity the customer ordered carries over to a short answer such as "chicken full" after "which biryani?". "ye", "yeh", "this", "wo" and "that" before a dish do not give a quantity. A variant the customer names always narrows the rows: "full mutton karahi" is the Full row, and "full karahi" can only be ambiguous between the Full rows.
+* `app/nlp/order_extractor.py`: a message with no items, from a customer who already has an order, no longer goes to a person. It changes nothing and the router reads the order back, starting with "• I did not find anything new to add or change in your order." (`NOTHING_CHANGED_NOTE` in `app/agent/router.py`), so the customer can confirm or correct it. Without an order, no items still goes to a person, and so does a low confidence reading.
+
+Verified:
+* `pytest` passes, 563 tests in the VM (4 new: no items with and without an order, low confidence with an order, the new prompt rules, and the router reading back an unchanged order ready for a YES).
+* A scratch script (not kept in the repo) ran the live extractor on the problem message with the real conversation before it, in three versions of the bot's price answer: the one the bot gave in a replay ("Mutton Karahi is available in Half for Rs 1,900 (currently sold out) and Full for Rs 3,600. Please let me know how many of each variant you would like!"), one saying "3 would be Rs 10,800", and one ending "Which one would you like, and how many?". With the old prompt: 28 of 28 correct (add 1 x KAR-MUT-F), so the live mistake is rare and could not be reproduced on demand. With the new prompt: 27 of 27 correct, and 1 call failed with Gemini 503 "high demand". So the change is checked not to make things worse, but it could not be shown to fix a mistake that did not happen in the replays.
+* `python -m scripts.ask --delay 5` with all four messages of the Phase 8 live test (dry run): the price question was answered, message 3 added 1 x Mutton Karahi (Full) with the total Rs 5,380, and message 4 ("full mutton karahi bhi order mein add karke total bill bata do") was read this time as one more, read back as 2 x Mutton Karahi (Full) with the total Rs 8,980. No handoff, and the readback lets the customer correct it before YES.
+* `python -m scripts.ask --orders --delay 4`: all 12 sample orders read as expected, including "biryani bhej do" asking between the 4 biryanis and "1 full karahi" asking between the Chicken and Mutton Full rows.
+
+Notes:
+* Asking again for an item already in the order is read either way by the model, as one more or as nothing new. Both are now safe, since either way the whole order is read back with its total before a YES.
+
 ### Still to do in this phase
-* Tighten the order extractor so it does not take a quantity from an earlier question or drop a size the customer said (the open issue from Phase 8).
 * Review error handling and logging across the webhook, intent classification, order extraction and sheet updates.
 * Read the Google service account key from an environment variable as well as a file, for hosting.
 * Deploy to Railway or Render with a hosted Redis and the environment variables set there, and point Meta's webhook at it.
