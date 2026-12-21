@@ -397,9 +397,23 @@ Notes:
 
 ### Still to do in this phase
 * Review error handling and logging across the webhook, intent classification, order extraction and sheet updates.
-* Read the Google service account key from an environment variable as well as a file, for hosting.
-* Deploy to Railway or Render with a hosted Redis and the environment variables set there, and point Meta's webhook at it.
+* Deploy on the developer's own Google Cloud VM. The developer will do this with Claude Code running on that VM. See "Deployment on the Google Cloud VM" below.
 * End to end trial on the deployed app from a phone that is not the developer's own: greeting, menu question, voice note order, confirmation, stock update, restaurant notification.
+
+### Deployment on the Google Cloud VM (decided 2026-12-21)
+
+Deviation from `PHASES.md`, which names Railway or Render: the developer already has a Google Cloud VM, and Google's free tier covers one e2-micro VM running all month in us-west1, us-central1 or us-east1, while Railway needs a paid plan for a bot that must answer at any hour (its free plan sleeps when idle). Reading the Google key from an environment variable is not needed, since the key file can be copied onto the VM as it is.
+
+What a session deploying on the VM needs to know:
+* `.env` and `credentials/service_account.json` are ignored by git, so a `git clone` does not bring them. Copy both from the development PC. `.env` must have `ORDER_ALERT_TEMPLATE_LANGUAGE=en_US`, since both alert templates were submitted in English (US).
+* Python 3.11 or newer is needed (the code uses `StrEnum` and `datetime.UTC`). Development and all tests use Python 3.14. Install with `pip install -r requirements.txt` in a virtual environment.
+* Install Redis on the VM (`sudo apt install redis-server` on Ubuntu or Debian) and set `REDIS_URL=redis://localhost:6379/0`. Without it, carts are kept in memory and lost on every restart.
+* Run uvicorn as a service that starts at boot and restarts after a crash (for example a systemd unit running `python -m uvicorn app.main:app --host 127.0.0.1 --port 8000` from the project folder, with no `--reload`).
+* Meta's webhook needs an HTTPS address with a valid certificate. Either run ngrok on the VM with the static domain already used in development (the webhook URL in Meta then stays the same, but ngrok allows that domain in one place at a time, so stop ngrok on the development PC first), or point a domain at the VM and put Caddy or another HTTPS proxy in front of port 8000. If the address changes, update the callback URL in Meta app > WhatsApp > Configuration.
+* Only one copy of the bot should answer the WhatsApp number. Stop uvicorn and ngrok on the development VM once the Google Cloud VM is live.
+* `WHATSAPP_TOKEN` is a system user token that never expires, so it can be used as it is.
+* While the bot uses Meta's test number (+1 555 184 6234), it can only message numbers on its recipient list (Meta app > WhatsApp > API Setup). The phone for the end to end trial must be added there first.
+* Check after deploying: `GET /health` answers `{"status":"ok"}` through the public address, `python -m scripts.show_menu` reads the menu on the VM, and a WhatsApp message gets a reply.
 
 ---
 
