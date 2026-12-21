@@ -117,7 +117,28 @@ def test_different_customers_do_not_wait_for_each_other(store):
     assert order[:2] == ["a start", "b start"]
 
 
+def test_claim_is_won_once_until_it_runs_out(store):
+    assert run(store.claim("handoff:923001", 600)) is True
+    assert run(store.claim("handoff:923001", 600)) is False
+    assert run(store.claim("handoff:923002", 600)) is True
+
+
+def test_claim_can_be_won_again_once_it_runs_out(store, redis_client):
+    run(store.claim("handoff:923001", 600))
+    if isinstance(store, RedisSessionStore):
+        run(redis_client.delete("munshi:claim:handoff:923001"))
+    else:
+        store._claims["handoff:923001"] = 0.0
+    assert run(store.claim("handoff:923001", 600)) is True
+
+
 # Redis specifics
+
+
+def test_redis_claim_expires_after_its_time(redis_client):
+    store = RedisSessionStore(redis_client, ttl_seconds=7200)
+    run(store.claim("handoff:923001", 600))
+    assert 590 < run(redis_client.ttl("munshi:claim:handoff:923001")) <= 600
 
 
 def test_redis_session_expires_after_the_ttl(redis_client):
@@ -157,6 +178,12 @@ def test_redis_down_raises_session_error_naming_the_setting(call):
     argument = sample_session() if call == "save" else "923001234567"
     with pytest.raises(SessionError, match="REDIS_URL"):
         run(getattr(store, call)(argument))
+
+
+def test_redis_down_while_claiming_raises_session_error():
+    store = RedisSessionStore(BrokenRedis(), ttl_seconds=7200)
+    with pytest.raises(SessionError, match="REDIS_URL"):
+        run(store.claim("handoff:923001", 600))
 
 
 def test_redis_down_while_locking_raises_session_error():

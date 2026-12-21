@@ -46,6 +46,10 @@ class Settings(BaseSettings):
     # The message template Meta approved for order alerts. Left empty, alerts go out as plain text, which
     # WhatsApp delivers only to a number that messaged the bot in the last 24 hours.
     order_alert_template: str = ""
+    # The message template Meta approved for telling the restaurant that a customer needs a person, sent
+    # to the same numbers. Left empty, these go out as plain text, with the same 24 hour limit.
+    handoff_alert_template: str = ""
+    # The language code of both templates, as Meta shows it: en for English, en_US for English (US).
     order_alert_template_language: str = "en"
 
     # Session store, used only by app/session. Left empty, sessions are kept in process memory.

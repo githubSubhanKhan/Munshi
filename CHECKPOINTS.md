@@ -320,11 +320,70 @@ Deviations and notes:
 
 ## Phase 9: Restaurant side order notification
 
-Status: not started
+Status: in progress. The code is done and plain text alerts arrived live, but the alert template is still in review at Meta, so the template path has not been seen working yet.
+
+Date: 2026-12-21 (code committed in `da0ea5c`)
+
+Built:
+* `app/notify/restaurant.py`: `RestaurantNotifier.order_placed(result)` tells every number in `ORDER_ALERT_NUMBERS` about an order the customer confirmed, all numbers at the same time. It is sent for a placed order and also for one recorded for a person to check (`NEEDS_CHECK`), since the restaurant must act on both. Never raises: a number that cannot be sent to is logged with WhatsApp's reason and the others still get it.
+* The alert goes out as the template named in `ORDER_ALERT_TEMPLATE` with 5 values: the order number, the customer (WhatsApp name and number with a "+"), the items on one line, the total, and the status. Without a template it goes out as plain text, with each line's price. The status is one of three sentences: confirmed with the stock taken; confirmed but still `pending` in the orders tab (set it to confirmed); or NOT final because the stock could not be taken (check the stock and contact the customer).
+* The items are cut to 600 characters, ending with how many more there are, and the customer's name to 60, since WhatsApp limits template length and the name is the customer's own choice.
+* `parse_numbers` accepts spaces, brackets, dashes and a leading "+" or "00", and leaves out a number written the local way (such as 03001234567) with an error in the log, since WhatsApp needs the country code.
+* `app/webhook/client.py`: `send_template(to, name, language, parameters)`. Line breaks, tabs and runs of spaces are taken out of each value, since WhatsApp refuses them in a template. A refused template says which name, language and number of values were sent. `WhatsAppSendError` is now a kind of `MessageSendError` (`app/models/sending.py`), so `app/notify` does not need to know about WhatsApp.
+* `app/webhook/parser.py`: `extract_failed_deliveries` reads the "failed" delivery statuses WhatsApp sends to the webhook, and `app/webhook/routes.py` logs each as "WhatsApp could not deliver message ...". This is how a plain text alert to a phone outside the 24 hour window shows up, since the API accepts it first and reports the failure later.
+* `app/webhook/routes.py`: the customer gets their reply first, then the restaurant is told. The restaurant is told even when the customer's reply could not be sent, since the order is placed either way. `Reply.new_order` carries the order from the router to the webhook.
+* `scripts/ask.py`: the alert for each confirmed order is printed. `--send-alerts` really sends it on WhatsApp, also for a dry run order, so the template can be checked without taking any stock.
+* New settings: `ORDER_ALERT_NUMBERS`, `ORDER_ALERT_TEMPLATE`, `ORDER_ALERT_TEMPLATE_LANGUAGE` (default `en`). The README section "Order alerts" has the template text to submit to Meta.
+
+Verified so far:
+* `pytest` passes, 532 tests in the VM on 2026-12-21 (58 new since Phase 8: the notifier and its three statuses, number parsing, item and name cutting, template sending and its errors, failed delivery statuses, and the webhook sending the alert after the customer's reply).
+* Plain text alert, live: on the night of 2026-12-20 to 2026-12-21, with uvicorn in the VM and ngrok forwarding to it, the developer placed orders on WhatsApp from their phone (number ending 935). The test orders were `261221-2VKD` (01:56:54 PKT, 1 x Raita, Rs 80) and `261221-RCA4` (02:01:20 PKT, 1 x Chicken Biryani (Half), Rs 450), both `confirmed` in the Orders tab. The developer confirmed the alert arrived on the restaurant number (ending 677). `ORDER_ALERT_TEMPLATE` was empty in `.env`, so these alerts were plain text, which WhatsApp delivered because the 677 phone had messaged the bot within the last 24 hours. How many seconds the alert took was not recorded.
+* Template alert, not yet working: on 2026-12-21 at 12:44 and 12:47, `python -m scripts.ask --send-alerts "1 raita" "yes"` (dry run) with `ORDER_ALERT_TEMPLATE=new_order_alert` was refused by WhatsApp with 404, error 132001, "template name (new_order_alert) does not exist in en" and then "in en_US". Nothing was sent. The developer then found the template is still in review at Meta, which is why it cannot be sent yet.
+
+Still to do before this phase is complete:
+1. Wait for Meta to approve `new_order_alert` (Active in WhatsApp Manager).
+2. Set `ORDER_ALERT_TEMPLATE=new_order_alert` in `.env` (`ORDER_ALERT_TEMPLATE_LANGUAGE=en_US` is already set) and run `python -m scripts.ask --send-alerts "1 raita" "yes"`. The 677 phone should get the template alert.
+3. Place one live order on WhatsApp from the 935 phone and note how many seconds after the YES the alert arrives on 677 (the milestone asks for a few seconds).
+If the template is approved and step 2 still gives error 132001, check that the template was made in the WhatsApp Business Account that holds the bot's number. The bot sends from Meta's test number (+1 555 184 6234, "Test Number"), which sits in its own test account and can only use templates made there.
+
+Deviations and notes:
+* `PHASES.md` says a restaurant facing number or group. The alert goes to one or more numbers listed in `ORDER_ALERT_NUMBERS` instead of a group, so the owner's and the kitchen's phones can each get it.
+* Template, not plain text, for the restaurant: WhatsApp delivers plain text from a business only to a number that messaged it in the last 24 hours, and a restaurant phone will not do that every day. An approved template can be sent at any time. Plain text stays as the fallback when no template is set, which is enough for testing.
+* This template was submitted in English (US), so its language code is `en_US`, not the default `en`.
+* `WHATSAPP_TOKEN` is a system user token that never expires (checked with Meta's `debug_token` on 2026-12-21), so it can be used as it is when the app is deployed in Phase 10.
+* Handoffs (anything the bot was not sure about) were only logged as "HANDOFF needed ..." when this phase was written. Phase 10 now sends them to the restaurant too.
 
 ## Phase 10: Pilot readiness
 
-Status: not started
+Status: in progress. Started on 2026-12-21 while Phase 9 waits for Meta to approve its template (see the notes below).
+
+### Step 1: handoffs reach a person (done 2026-12-21)
+
+Built:
+* `app/webhook/routes.py`: when a reply passes the customer to a person (it has a `handoff_reason` and placed no order), the restaurant is told after the customer has their reply, through `RestaurantNotifier.customer_needs_help`. The same customer sets off at most one such alert every 10 minutes (`HANDOFF_ALERT_EVERY_SECONDS`), so several confusing messages in a row do not flood the restaurant. Skipped alerts are logged. If the session store cannot be reached to check, the alert is sent anyway, since hearing twice is better than not at all. A reply that placed an order, even one a person must check, gets only the order alert, which already says so.
+* A crash while working out the reply is now a handoff too ("The bot hit an error while working out its reply"), since the customer is told a team member will contact them.
+* `app/notify/restaurant.py`: `customer_needs_help(phone, name, said, reason)` sends to every number in `ORDER_ALERT_NUMBERS`, as the template in the new setting `HANDOFF_ALERT_TEMPLATE` with 3 values (the customer, what they said, why the bot passed it on), or as plain text without one. What they said is cut to 300 characters and the reason to 200, each on one line. Both templates share `ORDER_ALERT_TEMPLATE_LANGUAGE`. The notifier warns at startup for each template that is not set.
+* `app/models/reply.py`: `Reply.customer_said` carries the customer's words to the webhook: the typed text, the words of a voice note as heard, or "[audio message]" and the like when there were none. Set by `app/agent/router.py` for every reply, also when the session store is down.
+* `app/session/store.py`: `claim(key, seconds)` in both stores, true the first time a key is claimed within that time (Redis `SET NX EX` under `munshi:claim:`, a dictionary of expiry times in memory).
+* `scripts/ask.py` prints the handoff alert for each handoff, and sends it with `--send-alerts`. It does not apply the 10 minute limit.
+* `README.md` has a new section "Handoff alerts" with the `customer_needs_help` template text to submit to Meta. `.env.example` has `HANDOFF_ALERT_TEMPLATE`.
+
+Verified:
+* `pytest` passes, 559 tests in the VM on 2026-12-21 (27 new: the handoff alert as text and as a template, values cut to one line, every number told and failures logged, no numbers set, settings and startup warnings, `claim` in both stores and with Redis down, the webhook sending the alert after the reply, once in 10 minutes per customer, with the store down, not for an order, after a crash, and for a message without words, the router carrying the customer's words, voice notes that cannot be made out no longer handed off, and every reply that mentions the team ending with the same promise).
+* `python -m scripts.ask "kal ka khana bilkul thanda tha, manager se baat karao"` against `gemini-3.5-flash-lite`: classified `complaint_or_escalation`, the customer got "I am sorry to hear that. I have passed your message to our team. A member of our team will contact you shortly.", and the alert to the restaurant number (ending 677) was printed with the customer, their message, and the reason "Complaint, or the customer asked for a person". Nothing was sent.
+* Not yet checked live on WhatsApp, and the `customer_needs_help` template is not yet submitted to Meta. Without it, handoff alerts go out as plain text with the same 24 hour limit as order alerts.
+
+Deviations and notes:
+* The customer is now told "A member of our team will contact you shortly." instead of "... will reply to you here shortly." Staff cannot reply in the bot's chat, since the bot's number is on the WhatsApp Cloud API and has no WhatsApp app, so they contact the customer from the restaurant's own phone. A way for staff to reply through the bot's number could come after version 1.
+* Changed from Phase 8: a voice note that could not be made out, or that is too long, is no longer a handoff. The customer is asked to send it again or type it, so there is nothing for a person to do yet, and many such notes are sent by mistake with no speech in them, which would make alerts noise. It is logged at INFO with the reason. A voice note that could not be downloaded or transcribed at all is still a handoff.
+* `CLAUDE.md` says not to start a phase while an earlier one is incomplete. The developer asked to start Phase 10 because the only thing left in Phase 9 is waiting for Meta to approve the `new_order_alert` template, which needs no code.
+
+### Still to do in this phase
+* Tighten the order extractor so it does not take a quantity from an earlier question or drop a size the customer said (the open issue from Phase 8).
+* Review error handling and logging across the webhook, intent classification, order extraction and sheet updates.
+* Read the Google service account key from an environment variable as well as a file, for hosting.
+* Deploy to Railway or Render with a hosted Redis and the environment variables set there, and point Meta's webhook at it.
+* End to end trial on the deployed app from a phone that is not the developer's own: greeting, menu question, voice note order, confirmation, stock update, restaurant notification.
 
 ---
 

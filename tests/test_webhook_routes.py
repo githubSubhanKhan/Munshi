@@ -16,7 +16,7 @@ from app.models.reply import Reply
 from app.notify.restaurant import get_restaurant_notifier
 from app.session.store import InMemorySessionStore, SessionError, get_session_store
 from app.webhook.client import MAX_TEXT_CHARS, WhatsAppSendError
-from app.webhook.routes import SOMETHING_WENT_WRONG_REPLY, get_whatsapp_client
+from app.webhook.routes import CRASH_HANDOFF_REASON, SOMETHING_WENT_WRONG_REPLY, get_whatsapp_client
 from tests.menu_samples import RAITA
 from tests.payloads import (
     PHONE_NUMBER_ID,
@@ -48,10 +48,17 @@ class FakeWhatsAppClient:
 class FakeAgent:
     """Stands in for the intent router: answers every message with a reply that names its text."""
 
-    def __init__(self, reply_text: str | None = None, crash: bool = False, new_order: PlaceResult | None = None) -> None:
+    def __init__(
+        self,
+        reply_text: str | None = None,
+        crash: bool = False,
+        new_order: PlaceResult | None = None,
+        handoff_reason: str | None = None,
+    ) -> None:
         self.reply_text = reply_text
         self.crash = crash
         self.new_order = new_order
+        self.handoff_reason = handoff_reason
         self.messages = []
 
     async def reply_to(self, message):
@@ -59,18 +66,25 @@ class FakeAgent:
         if self.crash:
             raise RuntimeError("simulated bug")
         text = self.reply_text or f"reply to {message.message_type}: {message.text}"
-        return Reply(text=text, new_order=self.new_order)
+        return Reply(
+            text=text, new_order=self.new_order, handoff_reason=self.handoff_reason, customer_said=message.text
+        )
 
 
 class FakeNotifier:
-    """Records each order the restaurant is told about, and how many customer replies were sent by then."""
+    """Records each order and handoff the restaurant is told about, and how many customer replies were
+    sent by then."""
 
     def __init__(self, whatsapp: FakeWhatsAppClient) -> None:
         self.whatsapp = whatsapp
         self.orders: list[tuple[PlaceResult, int]] = []
+        self.handoffs: list[tuple[str, str | None, str, str, int]] = []
 
     async def order_placed(self, result: PlaceResult) -> None:
         self.orders.append((result, len(self.whatsapp.sent)))
+
+    async def customer_needs_help(self, phone: str, name: str | None, said: str, reason: str) -> None:
+        self.handoffs.append((phone, name, said, reason, len(self.whatsapp.sent)))
 
 
 def placed_order() -> PlaceResult:
@@ -88,6 +102,9 @@ class BrokenSessionStore(InMemorySessionStore):
         super().__init__(ttl_seconds=60)
 
     async def is_repeat(self, message_id):
+        raise SessionError("Redis error (ConnectionError): Connection refused")
+
+    async def claim(self, key, seconds):
         raise SessionError("Redis error (ConnectionError): Connection refused")
 
 
@@ -300,10 +317,65 @@ def test_reply_without_a_new_order_tells_the_restaurant_nothing(client, whatsapp
     assert notifier.orders == []
 
 
-def test_crash_while_building_the_reply_tells_the_restaurant_nothing(client, notifier):
+def test_crash_while_building_the_reply_places_no_order_but_asks_the_restaurant_to_contact_the_customer(client, notifier):
     app.dependency_overrides[get_intent_router] = lambda: FakeAgent(crash=True, new_order=placed_order())
-    post_signed(client, messages_payload(text_message(message_id="wamid.CRASH2")))
+    post_signed(client, messages_payload(text_message("1 raita", message_id="wamid.CRASH2")))
     assert notifier.orders == []
+    assert notifier.handoffs == [(SENDER, "Ali", "1 raita", CRASH_HANDOFF_REASON, 1)]
+
+
+# Customers passed to a person
+
+
+def test_handoff_is_sent_to_the_restaurant_after_the_customers_reply(client, whatsapp, notifier):
+    app.dependency_overrides[get_intent_router] = lambda: FakeAgent(reply_text="Our team will contact you.", handoff_reason="Complaint")
+    post_signed(client, messages_payload(text_message("khana thanda tha")))
+    assert whatsapp.sent == [(SENDER, "Our team will contact you.")]
+    assert notifier.handoffs == [(SENDER, "Ali", "khana thanda tha", "Complaint", 1)]
+
+
+def test_restaurant_is_told_about_the_same_customer_once_in_ten_minutes(client, notifier):
+    app.dependency_overrides[get_intent_router] = lambda: FakeAgent(handoff_reason="Classifier was not sure")
+    post_signed(client, messages_payload(text_message("asdf", message_id="wamid.H1")))
+    post_signed(client, messages_payload(text_message("qwerty", message_id="wamid.H2")))
+    post_signed(client, messages_payload(text_message("zxcv", message_id="wamid.H3", sender="923339998888")))
+    assert [(phone, said) for phone, _, said, *_ in notifier.handoffs] == [(SENDER, "asdf"), ("923339998888", "zxcv")]
+
+
+def test_skipped_handoff_alert_is_logged(client, caplog):
+    app.dependency_overrides[get_intent_router] = lambda: FakeAgent(handoff_reason="Classifier was not sure")
+    with caplog.at_level(logging.INFO, logger="app.webhook.routes"):
+        post_signed(client, messages_payload(text_message("asdf", message_id="wamid.H4")))
+        post_signed(client, messages_payload(text_message("qwerty", message_id="wamid.H5")))
+    assert f"Handoff for {SENDER} not sent to the restaurant: it was told about this customer in the last 10 minutes" in caplog.text
+
+
+def test_handoff_is_still_sent_when_the_session_store_is_down(client, notifier, caplog):
+    app.dependency_overrides[get_session_store] = lambda: BrokenSessionStore()
+    app.dependency_overrides[get_intent_router] = lambda: FakeAgent(handoff_reason="Classifier was not sure")
+    with caplog.at_level(logging.WARNING, logger="app.webhook.routes"):
+        post_signed(client, messages_payload(text_message("asdf", message_id="wamid.H6")))
+    assert len(notifier.handoffs) == 1
+    assert "sending it anyway" in caplog.text
+
+
+def test_order_that_needs_a_person_gets_only_the_order_alert(client, notifier):
+    order = placed_order()
+    app.dependency_overrides[get_intent_router] = lambda: FakeAgent(new_order=order, handoff_reason="status still pending")
+    post_signed(client, messages_payload(text_message("yes", message_id="wamid.YES2")))
+    assert notifier.orders == [(order, 1)]
+    assert notifier.handoffs == []
+
+
+def test_reply_without_a_handoff_sends_no_handoff_alert(client, notifier):
+    post_signed(client, messages_payload(text_message("menu")))
+    assert notifier.handoffs == []
+
+
+def test_handoff_for_a_message_without_words_names_its_kind(client, notifier):
+    app.dependency_overrides[get_intent_router] = lambda: FakeAgent(handoff_reason="Voice note could not be listened to")
+    post_signed(client, messages_payload(media_message("audio", message_id="wamid.AUDIO9")))
+    assert notifier.handoffs[0][2] == "[audio message]"
 
 
 def test_failed_delivery_is_logged_with_whatsapps_reason_and_gets_no_reply(client, whatsapp, agent, caplog):

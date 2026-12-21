@@ -12,7 +12,8 @@ the cart, and every change is answered with the whole order read back with a tot
 only straight after such a readback, and places exactly the order read back: its stock is taken
 from the menu and it is recorded in the orders tab (app/sheets/orders.py). The reply then carries the
 order, so the restaurant is told about it (app/notify). Anything the bot cannot handle or did not
-understand is passed to a person.
+understand is passed to a person: the reply says a team member will contact the customer, and the
+restaurant is told who and why (app/notify, sent by app/webhook).
 """
 
 import logging
@@ -58,7 +59,9 @@ ORDER_CHANGE_INTENTS = {Intent.ORDER_INTENT, Intent.ORDER_MODIFICATION}
 # WhatsApp sends voice notes, and audio files a customer forwards, as "audio".
 VOICE_MESSAGE_TYPES = {"audio"}
 
-TEAM_WILL_REPLY = "A member of our team will reply to you here shortly."
+# Staff contact the customer from the restaurant's own phone, since the bot's number has no app to
+# reply from, so the customer is not told the reply will come in this chat.
+TEAM_WILL_REPLY = "A member of our team will contact you shortly."
 NOT_TEXT_REPLY = "Sorry, I can only read text and voice messages for now. Please type your question."
 VOICE_UNCLEAR_REPLY = "Sorry, I could not make out your voice note. Could you send it again, or type your message?"
 VOICE_TOO_LONG_REPLY = "Sorry, your voice note is too long for me. Could you send a shorter one, or type your message?"
@@ -82,6 +85,14 @@ MENU_FOOTER = "Ask me about any dish, its price, or whether it is available toda
 
 # A customer who opens with salam gets the reply to salam. Only changes the greeting's first words.
 SALAM_PATTERN = re.compile(r"sala+m|\bslam|\baoa\b|سلام", re.IGNORECASE)
+
+
+def said(message: IncomingMessage, heard: str | Reply | None) -> str:
+    """What the customer said: the typed text or the words of their voice note, or the kind of message
+    it was when it has no words to act on, such as "[image message]"."""
+    if isinstance(heard, str):
+        return heard
+    return message.text or f"[{message.message_type} message]"
 
 
 class IntentRouter:
@@ -114,8 +125,7 @@ class IntentRouter:
                 # Inside the lock, so a voice note is answered before a message the customer sent after it.
                 heard = await self._hear(message)
                 reply = await self._route(message, heard, session)
-                said = heard if isinstance(heard, str) else message.text or f"[{message.message_type} message]"
-                session.remember(Speaker.CUSTOMER, said)
+                session.remember(Speaker.CUSTOMER, said(message, heard))
                 session.remember(Speaker.BOT, reply.text)
                 await self._save(session)
         except SessionError as exc:
@@ -124,6 +134,7 @@ class IntentRouter:
             if heard is None:
                 heard = await self._hear(message)
             reply = await self._route(message, heard, None)
+        reply = reply.model_copy(update={"customer_said": said(message, heard)})
         if reply.needs_handoff:
             logger.warning(
                 "HANDOFF needed for message %s from %s: %s", message.message_id, message.sender, reply.handoff_reason
@@ -152,13 +163,17 @@ class IntentRouter:
         if transcript.outcome is TranscriptOutcome.HEARD:
             logger.info("Voice note %s heard as %r", message.message_id, transcript.text)
             return transcript.text
-        if transcript.outcome is TranscriptOutcome.UNCLEAR:
-            text = VOICE_UNCLEAR_REPLY
-        elif transcript.outcome is TranscriptOutcome.TOO_LONG:
-            text = VOICE_TOO_LONG_REPLY
-        else:
-            text = VOICE_FAILED_REPLY
-        return Reply(text=text, handoff_reason=f"Voice note not understood: {transcript.reason}")
+        if transcript.outcome in (TranscriptOutcome.UNCLEAR, TranscriptOutcome.TOO_LONG):
+            # The customer is asked to send it again or type it, so there is nothing for a person to do
+            # yet. Many such notes are sent by mistake and hold no speech at all.
+            logger.info(
+                "Voice note %s not acted on, the customer is asked to send it again: %s",
+                message.message_id,
+                transcript.reason,
+            )
+            unclear = transcript.outcome is TranscriptOutcome.UNCLEAR
+            return Reply(text=VOICE_UNCLEAR_REPLY if unclear else VOICE_TOO_LONG_REPLY)
+        return Reply(text=VOICE_FAILED_REPLY, handoff_reason=f"Voice note could not be listened to: {transcript.reason}")
 
     async def _route(self, message: IncomingMessage, heard: str | Reply, session: Session | None) -> Reply:
         """The reply to the message, whose words are heard (or the reply to send if it has none).

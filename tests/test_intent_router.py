@@ -845,18 +845,64 @@ def test_voice_note_is_remembered_as_its_words():
     [
         (TranscriptOutcome.UNCLEAR, router_module.VOICE_UNCLEAR_REPLY),
         (TranscriptOutcome.TOO_LONG, router_module.VOICE_TOO_LONG_REPLY),
-        (TranscriptOutcome.FAILED, router_module.VOICE_FAILED_REPLY),
     ],
 )
-def test_voice_note_that_cannot_be_acted_on_goes_to_a_person_without_guessing(outcome, expected):
+def test_voice_note_that_cannot_be_made_out_asks_for_it_again_without_guessing(outcome, expected, caplog):
+    # Not passed to a person: the customer is asked to send it again or type it, and many such notes
+    # are sent by mistake, so telling the restaurant about each would only be noise.
     classifier, extractor = FakeClassifier(Intent.ORDER_INTENT), FakeExtractor()
     voice = FakeTranscriber(Transcript(outcome=outcome, text="2 ... biryani", reason="background noise"))
-    reply = reply_to(voice_note(), classifier=classifier, extractor=extractor, voice=voice)
+    with caplog.at_level(logging.INFO, logger="app.agent.router"):
+        reply = reply_to(voice_note(), classifier=classifier, extractor=extractor, voice=voice)
     assert reply.text == expected
-    assert reply.needs_handoff
-    assert "background noise" in reply.handoff_reason
+    assert not reply.needs_handoff
+    assert "background noise" in caplog.text
     assert classifier.texts == []
     assert extractor.calls == []
+
+
+def test_voice_note_that_could_not_be_listened_to_goes_to_a_person_without_guessing():
+    classifier, extractor = FakeClassifier(Intent.ORDER_INTENT), FakeExtractor()
+    voice = FakeTranscriber(Transcript(outcome=TranscriptOutcome.FAILED, reason="download failed"))
+    reply = reply_to(voice_note(), classifier=classifier, extractor=extractor, voice=voice)
+    assert reply.text == router_module.VOICE_FAILED_REPLY
+    assert reply.needs_handoff
+    assert "download failed" in reply.handoff_reason
+    assert classifier.texts == []
+    assert extractor.calls == []
+
+
+def test_every_reply_that_passes_the_customer_to_a_person_says_the_team_will_contact_them():
+    for name in dir(router_module):
+        value = getattr(router_module, name)
+        if name.endswith("_REPLY") and isinstance(value, str) and "team" in value:
+            assert value.endswith(router_module.TEAM_WILL_REPLY), name
+    assert "here" not in router_module.TEAM_WILL_REPLY
+
+
+# What the customer said, carried on the reply for the restaurant
+
+
+def test_reply_carries_the_customers_typed_words():
+    classifier = FakeClassifier(Intent.UNCLEAR, handoff_reason="could not tell")
+    assert reply_to(message("  asdfgh \n"), classifier=classifier).customer_said == "asdfgh"
+
+
+def test_reply_carries_the_words_of_a_voice_note_as_heard():
+    classifier = FakeClassifier(Intent.COMPLAINT_OR_ESCALATION)
+    reply = reply_to(voice_note(), classifier=classifier, voice=FakeTranscriber("khana thanda tha"))
+    assert reply.needs_handoff
+    assert reply.customer_said == "khana thanda tha"
+
+
+def test_reply_to_a_voice_note_that_could_not_be_listened_to_says_it_was_a_voice_note():
+    voice = FakeTranscriber(Transcript(outcome=TranscriptOutcome.FAILED, reason="download failed"))
+    assert reply_to(voice_note(), voice=voice).customer_said == "[audio message]"
+
+
+def test_reply_carries_the_customers_words_when_the_store_is_down():
+    classifier = FakeClassifier(Intent.UNCLEAR, handoff_reason="could not tell")
+    assert reply_to(message("asdfgh"), classifier=classifier, sessions=BrokenStore()).customer_said == "asdfgh"
 
 
 def test_voice_note_that_cannot_be_acted_on_is_remembered_as_a_voice_note():

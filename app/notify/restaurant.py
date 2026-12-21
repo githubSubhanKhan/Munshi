@@ -1,4 +1,5 @@
-"""Tells the restaurant about each new order, on the WhatsApp numbers in ORDER_ALERT_NUMBERS.
+"""Tells the restaurant about each new order, and about each customer the bot passed to a person, on
+the WhatsApp numbers in ORDER_ALERT_NUMBERS.
 
 An alert goes out as the message template named in ORDER_ALERT_TEMPLATE, since WhatsApp delivers an
 approved template at any time. Without a template it goes out as plain text, which WhatsApp delivers
@@ -10,6 +11,11 @@ The template's body takes 5 values, in this order (the README has the whole temp
     {{3}} the items, on one line    2 x Chicken Biryani (Full), 1 x Raita
     {{4}} the total                 Rs 1,780
     {{5}} the status                Confirmed. The stock is already taken from the sheet.
+
+A customer the bot passed to a person goes out as the template in HANDOFF_ALERT_TEMPLATE, with 3 values:
+    {{1}} the customer              Ali, +923001234567
+    {{2}} what they said            biryani mein mirch kam kar dena
+    {{3}} why the bot passed it on  A request the bot does not handle (special_request)
 
 The WhatsApp API call itself is made by app/webhook: this module only needs something that sends.
 """
@@ -35,6 +41,11 @@ logger = logging.getLogger(__name__)
 MAX_ITEMS_CHARS = 600
 # The customer's WhatsApp profile name is theirs to choose, so it is kept short.
 MAX_NAME_CHARS = 60
+# What the customer said and why the bot passed it on are cut to fit in one alert.
+MAX_SAID_CHARS = 300
+MAX_REASON_CHARS = 200
+
+HANDOFF_FOOTER = "The bot told the customer that a team member will contact them. Please contact the customer directly."
 
 STATUS_CONFIRMED = "Confirmed. The stock is already taken from the sheet."
 STATUS_NOT_MARKED = (
@@ -60,12 +71,18 @@ class AlertSender(Protocol):
 
 class RestaurantNotifier:
     def __init__(
-        self, sender: AlertSender, numbers: Sequence[str], template: str = "", template_language: str = "en"
+        self,
+        sender: AlertSender,
+        numbers: Sequence[str],
+        template: str = "",
+        template_language: str = "en",
+        handoff_template: str = "",
     ) -> None:
         self._sender = sender
         self._numbers = tuple(numbers)
         self._template = template
         self._template_language = template_language
+        self._handoff_template = handoff_template
 
     @property
     def numbers(self) -> tuple[str, ...]:
@@ -84,19 +101,33 @@ class RestaurantNotifier:
             logger.warning("Order %s was not sent to the restaurant: ORDER_ALERT_NUMBERS is not set", placed.order_id)
             return
         status = order_status(result)
-        await asyncio.gather(*(self._send(number, placed, status) for number in self._numbers))
+        what = f"Order {placed.order_id}"
+        values, text = template_values(placed, status), alert_text(placed, status)
+        await asyncio.gather(*(self._send(number, what, self._template, values, text) for number in self._numbers))
 
-    async def _send(self, number: str, placed: PlacedOrder, status: str) -> None:
-        try:
-            if self._template:
-                values = template_values(placed, status)
-                message_id = await self._sender.send_template(number, self._template, self._template_language, values)
-            else:
-                message_id = await self._sender.send_text(number, alert_text(placed, status))
-        except MessageSendError as exc:
-            logger.error("Order %s could not be sent to the restaurant number %s: %s", placed.order_id, number, exc)
+    async def customer_needs_help(self, phone: str, name: str | None, said: str, reason: str) -> None:
+        """Tell every alert number that the bot passed this customer to a person, and why. Never raises."""
+        what = f"Handoff for {phone}"
+        if not self._numbers:
+            logger.warning("%s was not sent to the restaurant: ORDER_ALERT_NUMBERS is not set", what)
             return
-        logger.info("Order %s sent to the restaurant number %s (message id %s)", placed.order_id, number, message_id)
+        values = handoff_values(phone, name, said, reason)
+        text = handoff_text(*values)
+        await asyncio.gather(
+            *(self._send(number, what, self._handoff_template, values, text) for number in self._numbers)
+        )
+
+    async def _send(self, number: str, what: str, template: str, values: list[str], text: str) -> None:
+        """Send one alert as the template if there is one, else as plain text. Logs the outcome."""
+        try:
+            if template:
+                message_id = await self._sender.send_template(number, template, self._template_language, values)
+            else:
+                message_id = await self._sender.send_text(number, text)
+        except MessageSendError as exc:
+            logger.error("%s could not be sent to the restaurant number %s: %s", what, number, exc)
+            return
+        logger.info("%s sent to the restaurant number %s (message id %s)", what, number, message_id)
 
 
 def order_status(result: PlaceResult) -> str:
@@ -127,9 +158,32 @@ def alert_text(placed: PlacedOrder, status: str) -> str:
 
 def customer_contact(placed: PlacedOrder) -> str:
     """The customer's WhatsApp name if they have one, then their number with a + so it can be tapped."""
-    phone = placed.customer_phone if placed.customer_phone.startswith("+") else f"+{placed.customer_phone}"
-    name = " ".join((placed.customer_name or "").split())[:MAX_NAME_CHARS].strip()
-    return f"{name}, {phone}" if name else phone
+    return contact(placed.customer_phone, placed.customer_name)
+
+
+def contact(phone: str, name: str | None) -> str:
+    """For example "Ali, +923001234567", or only the number when there is no name."""
+    number = phone if phone.startswith("+") else f"+{phone}"
+    short_name = " ".join((name or "").split())[:MAX_NAME_CHARS].strip()
+    return f"{short_name}, {number}" if short_name else number
+
+
+def handoff_values(phone: str, name: str | None, said: str, reason: str) -> list[str]:
+    """The handoff template's 3 values: the customer, what they said, and why the bot passed it on."""
+    return [contact(phone, name), shorten(said, MAX_SAID_CHARS), shorten(reason, MAX_REASON_CHARS)]
+
+
+def handoff_text(customer: str, said: str, reason: str) -> str:
+    """The handoff alert as plain text, for when no template is set."""
+    return "\n".join(
+        ["*Customer needs help*", f"Customer: {customer}", f"Their message: {said}", f"Reason: {reason}", "", HANDOFF_FOOTER]
+    )
+
+
+def shorten(text: str, limit: int) -> str:
+    """The text on one line, cut to the limit with "..." at the end if it is longer."""
+    flat = " ".join(text.split())
+    return flat if len(flat) <= limit else flat[: limit - 3].rstrip() + "..."
 
 
 def items_line(order: Order, limit: int = MAX_ITEMS_CHARS) -> str:
@@ -177,12 +231,21 @@ def restaurant_notifier(settings: Settings, sender: AlertSender) -> RestaurantNo
     template = settings.order_alert_template.strip()
     if not numbers:
         logger.warning("ORDER_ALERT_NUMBERS is not set, so the restaurant is not told about new orders")
-    elif not template:
-        logger.warning(
-            "ORDER_ALERT_TEMPLATE is not set, so order alerts go out as plain text, which WhatsApp delivers "
-            "only to a number that messaged the bot in the last 24 hours"
-        )
-    return RestaurantNotifier(sender, numbers, template, settings.order_alert_template_language.strip() or "en")
+    handoff_template = settings.handoff_alert_template.strip()
+    if numbers:
+        for setting, value, kind in (
+            ("ORDER_ALERT_TEMPLATE", template, "order alerts"),
+            ("HANDOFF_ALERT_TEMPLATE", handoff_template, "alerts about customers who need a person"),
+        ):
+            if not value:
+                logger.warning(
+                    "%s is not set, so %s go out as plain text, which WhatsApp delivers only to a number that "
+                    "messaged the bot in the last 24 hours",
+                    setting,
+                    kind,
+                )
+    language = settings.order_alert_template_language.strip() or "en"
+    return RestaurantNotifier(sender, numbers, template, language, handoff_template)
 
 
 @lru_cache

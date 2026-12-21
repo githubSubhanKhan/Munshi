@@ -4,9 +4,10 @@ never in Redis, so the script does not touch the live bot's sessions.
 
 A confirmed order is checked against the live menu as the bot would check it, but nothing is
 written to the sheet unless --place-orders is given: the stock changes it would make are printed.
-The restaurant alert for each confirmed order is printed too, and only sent on WhatsApp, to
-ORDER_ALERT_NUMBERS, with --send-alerts (also for a dry run order, so it checks the alert template
-without taking any stock).
+The restaurant alert for each confirmed order, and for each message passed to a person, is printed
+too, and only sent on WhatsApp, to ORDER_ALERT_NUMBERS, with --send-alerts (also for a dry run order,
+so it checks the alert templates without taking any stock). Unlike the live bot, every handoff here
+gets its own alert, with no 10 minute wait between alerts about the same customer.
 
 Run from the project root:
     python -m scripts.ask                                    (the built in sample questions)
@@ -144,7 +145,11 @@ def printed_notifier(settings) -> RestaurantNotifier:
     if notifier.numbers:
         return notifier
     return RestaurantNotifier(
-        PrintedAlerts(), ["restaurant"], settings.order_alert_template.strip(), settings.order_alert_template_language
+        PrintedAlerts(),
+        ["restaurant"],
+        settings.order_alert_template.strip(),
+        settings.order_alert_template_language,
+        settings.handoff_alert_template.strip(),
     )
 
 
@@ -251,6 +256,8 @@ async def main() -> int:
             print(f"    HANDOFF: {reply.handoff_reason}")
         if reply.new_order is not None:
             await notifier.order_placed(reply.new_order)
+        elif reply.needs_handoff:
+            await notifier.customer_needs_help(sender, None, reply.customer_said or "", reply.handoff_reason or "")
     return 0
 
 

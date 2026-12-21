@@ -26,9 +26,12 @@ router = APIRouter()
 NO_REPLY_MESSAGE_TYPES = {"reaction"}
 
 # Sent when building the reply crashed, so the customer is not left with no answer at all.
-SOMETHING_WENT_WRONG_REPLY = (
-    "Sorry, something went wrong on our side. A member of our team will reply to you here shortly."
-)
+SOMETHING_WENT_WRONG_REPLY = "Sorry, something went wrong on our side. A member of our team will contact you shortly."
+CRASH_HANDOFF_REASON = "The bot hit an error while working out its reply (the server log has the details)"
+
+# The restaurant is told about a customer who needs a person at most once in this long, so a customer
+# who sends several messages the bot cannot handle does not set off one alert for each.
+HANDOFF_ALERT_EVERY_SECONDS = 10 * 60
 
 # How much of each reply goes into the log.
 LOGGED_REPLY_CHARS = 300
@@ -115,7 +118,7 @@ async def receive_webhook(
             message.text,
         )
         if message.message_type not in NO_REPLY_MESSAGE_TYPES:
-            background_tasks.add_task(send_reply, client, agent, notifier, message)
+            background_tasks.add_task(send_reply, client, agent, notifier, sessions, message)
     return {"status": "received"}
 
 
@@ -130,23 +133,52 @@ async def is_repeat(sessions: SessionStore, message_id: str) -> bool:
 
 
 async def send_reply(
-    client: WhatsAppClient, agent: IntentRouter, notifier: RestaurantNotifier, message: IncomingMessage
+    client: WhatsAppClient,
+    agent: IntentRouter,
+    notifier: RestaurantNotifier,
+    sessions: SessionStore,
+    message: IncomingMessage,
 ) -> None:
     """Work out the reply to one message and send it, split into several messages if it is long.
 
     If the message placed an order, the restaurant is told about it once the customer has their reply,
-    and also when the reply could not be sent, since the order is placed either way.
+    and also when the reply could not be sent, since the order is placed either way. If the reply
+    passed the customer to a person, the restaurant is told who, what they said, and why.
     """
     try:
         reply = await agent.reply_to(message)
     except Exception:
         # Runs as a background task, so nothing above would report a crash. Log it and still answer.
         logger.exception("Could not build a reply to message %s", message.message_id)
-        reply = Reply(text=SOMETHING_WENT_WRONG_REPLY)
+        reply = Reply(text=SOMETHING_WENT_WRONG_REPLY, handoff_reason=CRASH_HANDOFF_REASON)
 
     await send_text(client, message, reply.text)
     if reply.new_order is not None:
+        # The order alert already says when a person must check the order.
         await notifier.order_placed(reply.new_order)
+    elif reply.needs_handoff:
+        await tell_restaurant_of_handoff(notifier, sessions, message, reply)
+
+
+async def tell_restaurant_of_handoff(
+    notifier: RestaurantNotifier, sessions: SessionStore, message: IncomingMessage, reply: Reply
+) -> None:
+    """Tell the restaurant that this customer needs a person, unless it was told in the last few minutes."""
+    try:
+        first = await sessions.claim(f"handoff:{message.sender}", HANDOFF_ALERT_EVERY_SECONDS)
+    except SessionError as exc:
+        # Better the restaurant hears twice than not at all.
+        logger.warning("Could not check for a recent handoff alert about %s, sending it anyway: %s", message.sender, exc)
+        first = True
+    if not first:
+        logger.info(
+            "Handoff for %s not sent to the restaurant: it was told about this customer in the last %d minutes",
+            message.sender,
+            HANDOFF_ALERT_EVERY_SECONDS // 60,
+        )
+        return
+    said = reply.customer_said or message.text or f"[{message.message_type} message]"
+    await notifier.customer_needs_help(message.sender, message.sender_name, said, reply.handoff_reason or "")
 
 
 async def send_text(client: WhatsAppClient, message: IncomingMessage, text: str) -> None:

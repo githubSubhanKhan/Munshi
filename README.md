@@ -64,7 +64,7 @@ Munshi/
    * `LLM_API_KEY` (Google Gemini API key, also used to transcribe voice notes)
    * `RESTAURANT_NAME` (optional, shown in the greeting and the menu)
    * `REDIS_URL` (Redis for carts and conversation memory, for example `redis://localhost:6379/0`. On Ubuntu, install Redis with `sudo apt install redis-server`.)
-   * `ORDER_ALERT_NUMBERS`, `ORDER_ALERT_TEMPLATE` (the restaurant's WhatsApp numbers that are told about each new order, and the message template used to tell them. See "Order alerts" below.)
+   * `ORDER_ALERT_NUMBERS`, `ORDER_ALERT_TEMPLATE`, `HANDOFF_ALERT_TEMPLATE` (the restaurant's WhatsApp numbers that are told about each new order and each customer who needs a person, and the message templates used to tell them. See "Order alerts" and "Handoff alerts" below.)
 
 3. Run the app locally.
 
@@ -126,6 +126,37 @@ WhatsApp only lets a business send ordinary text to a number that messaged it in
 4. Check it without placing a real order: `python -m scripts.ask --send-alerts "1 raita" "yes"` sends the alert for a dry run order, without changing the sheet.
 
 Without `ORDER_ALERT_TEMPLATE`, alerts are sent as plain text, which arrives only if that phone messaged the bot in the last 24 hours. That is enough for a quick test, not for a restaurant. When WhatsApp cannot deliver an alert, or any other message, the server logs "WhatsApp could not deliver message" with WhatsApp's reason.
+
+## Handoff alerts
+
+When the bot cannot help a customer (a complaint, a request it does not handle, a message it is not sure about, an order it could not place), it tells the customer that a team member will contact them, and tells the same `ORDER_ALERT_NUMBERS` who the customer is, what they said, and why. Staff then contact the customer from the restaurant's own phone, since the bot's number has no WhatsApp app to reply from. The restaurant is told about the same customer at most once every 10 minutes, so a customer who sends several such messages does not set off an alert for each.
+
+A voice note the bot could not make out, or one that is too long, is not passed on: the customer is asked to send it again or type it.
+
+Like order alerts, these need their own approved template to arrive at any time. Create a second template the same way as above:
+
+* Category: Utility
+* Name: `customer_needs_help`
+* Language: the same as `new_order_alert`
+* Variable type: Number
+* Body:
+
+  ```
+  Customer needs help
+
+  Customer: {{1}}
+  Their message: {{2}}
+  Reason: {{3}}
+
+  The bot told the customer that a team member will contact them. Please contact the customer directly.
+  ```
+
+* Sample values:
+  * `{{1}}`: `Ali, +923001234567`
+  * `{{2}}`: `kal ka khana thanda tha, manager se baat karao`
+  * `{{3}}`: `Complaint, or the customer asked for a person`
+
+Once it is Active, set `HANDOFF_ALERT_TEMPLATE=customer_needs_help` in `.env`. Both templates use `ORDER_ALERT_TEMPLATE_LANGUAGE`, so submit them in the same language. To see the alert without sending it, run `python -m scripts.ask "kal ka khana thanda tha, manager se baat karao"`, and add `--send-alerts` to send it.
 
 ## Current status
 

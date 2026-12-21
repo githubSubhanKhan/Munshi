@@ -8,11 +8,15 @@ from app.config import Settings
 from app.models.order import Order, OrderLine, PlacedOrder, PlaceOutcome, PlaceResult
 from app.models.sending import MessageSendError
 from app.notify.restaurant import (
+    HANDOFF_FOOTER,
+    MAX_REASON_CHARS,
+    MAX_SAID_CHARS,
     STATUS_CONFIRMED,
     STATUS_NEEDS_CHECK,
     STATUS_NOT_MARKED,
     RestaurantNotifier,
     alert_text,
+    handoff_values,
     items_line,
     parse_numbers,
     restaurant_notifier,
@@ -248,3 +252,98 @@ def test_notifier_without_numbers_warns_that_the_restaurant_is_not_told(caplog):
     with caplog.at_level(logging.WARNING, logger="app.notify.restaurant"):
         restaurant_notifier(settings(), FakeSender())
     assert "ORDER_ALERT_NUMBERS is not set" in caplog.text
+
+
+# Customers the bot passed to a person
+
+
+def needs_help(notifier: RestaurantNotifier, said="biryani mein mirch kam kar dena", reason="A request the bot does not handle (special_request)", name="Ali"):
+    asyncio.run(notifier.customer_needs_help("923001234567", name, said, reason))
+
+
+def test_handoff_as_text_has_the_customer_their_message_and_the_reason():
+    sender = FakeSender()
+    needs_help(RestaurantNotifier(sender, [KITCHEN]))
+    assert sender.texts == [
+        (
+            KITCHEN,
+            "*Customer needs help*\n"
+            "Customer: Ali, +923001234567\n"
+            "Their message: biryani mein mirch kam kar dena\n"
+            "Reason: A request the bot does not handle (special_request)\n"
+            "\n"
+            f"{HANDOFF_FOOTER}",
+        )
+    ]
+    assert sender.templates == []
+
+
+def test_handoff_as_template_fills_its_three_values_in_order():
+    sender = FakeSender()
+    needs_help(RestaurantNotifier(sender, [KITCHEN], "new_order_alert", "en_US", "customer_needs_help"))
+    assert sender.templates == [
+        (
+            KITCHEN,
+            "customer_needs_help",
+            "en_US",
+            ["Ali, +923001234567", "biryani mein mirch kam kar dena", "A request the bot does not handle (special_request)"],
+        )
+    ]
+
+
+def test_handoff_without_its_own_template_goes_as_text_even_when_orders_have_one():
+    sender = FakeSender()
+    needs_help(RestaurantNotifier(sender, [KITCHEN], "new_order_alert"))
+    assert sender.templates == []
+    assert sender.texts[0][1].startswith("*Customer needs help*")
+
+
+def test_handoff_values_fit_on_one_line_and_are_cut():
+    customer, said, reason = handoff_values("923001234567", None, "line one\n\nline   two " * 100, "x" * 1000)
+    assert customer == "+923001234567"
+    assert "\n" not in said and "  " not in said
+    assert len(said) <= MAX_SAID_CHARS and said.endswith("...") and not said.endswith(" ...")
+    assert len(reason) == MAX_REASON_CHARS and reason.endswith("...")
+
+
+def test_short_handoff_values_are_not_cut():
+    assert handoff_values("+923001234567", "Ali", "1 raita", "unsure")[1:] == ["1 raita", "unsure"]
+
+
+def test_handoff_goes_to_every_alert_number_and_is_logged(caplog):
+    sender = FakeSender(failing=(KITCHEN,))
+    with caplog.at_level(logging.INFO, logger="app.notify.restaurant"):
+        needs_help(RestaurantNotifier(sender, [KITCHEN, OWNER]))
+    assert [to for to, _ in sender.texts] == [OWNER]
+    assert f"Handoff for 923001234567 could not be sent to the restaurant number {KITCHEN}" in caplog.text
+    assert f"Handoff for 923001234567 sent to the restaurant number {OWNER}" in caplog.text
+
+
+def test_handoff_with_no_alert_numbers_sends_nothing_and_says_so(caplog):
+    sender = FakeSender()
+    with caplog.at_level(logging.WARNING, logger="app.notify.restaurant"):
+        needs_help(RestaurantNotifier(sender, []))
+    assert sender.texts == [] and sender.templates == []
+    assert "Handoff for 923001234567 was not sent to the restaurant: ORDER_ALERT_NUMBERS is not set" in caplog.text
+
+
+def test_notifier_from_settings_uses_the_handoff_template_in_the_same_language():
+    sender = FakeSender()
+    notifier = restaurant_notifier(
+        settings(
+            order_alert_numbers=KITCHEN,
+            order_alert_template="new_order_alert",
+            handoff_alert_template=" customer_needs_help ",
+            order_alert_template_language="en_US",
+        ),
+        sender,
+    )
+    needs_help(notifier)
+    assert sender.templates[0][:3] == (KITCHEN, "customer_needs_help", "en_US")
+
+
+def test_notifier_without_a_handoff_template_warns_that_text_needs_the_24_hour_window(caplog):
+    with caplog.at_level(logging.WARNING, logger="app.notify.restaurant"):
+        restaurant_notifier(settings(order_alert_numbers=KITCHEN, order_alert_template="new_order_alert"), FakeSender())
+    assert "HANDOFF_ALERT_TEMPLATE is not set" in caplog.text
+    assert "ORDER_ALERT_TEMPLATE is not set" not in caplog.text

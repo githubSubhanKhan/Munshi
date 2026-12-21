@@ -55,6 +55,8 @@ class SessionStore(Protocol):
 
     async def is_repeat(self, message_id: str) -> bool: ...
 
+    async def claim(self, key: str, seconds: float) -> bool: ...
+
 
 class RedisSessionStore:
     def __init__(self, client: redis.Redis, ttl_seconds: float) -> None:
@@ -120,6 +122,15 @@ class RedisSessionStore:
             raise SessionError(_describe(exc)) from exc
         return not first_time
 
+    async def claim(self, key: str, seconds: float) -> bool:
+        """True if key was not claimed in the last seconds, and claim it. For doing something at most
+        once in a while, such as telling the restaurant about the same customer."""
+        try:
+            first_time = await self._client.set(f"{KEY_PREFIX}:claim:{key}", 1, nx=True, ex=max(1, int(seconds)))
+        except RedisError as exc:
+            raise SessionError(_describe(exc)) from exc
+        return bool(first_time)
+
 
 class InMemorySessionStore:
     """Keeps sessions in process memory: lost on restart and not shared between workers.
@@ -134,6 +145,7 @@ class InMemorySessionStore:
         self._stock_lock = asyncio.Lock()
         self._seen: OrderedDict[str, None] = OrderedDict()
         self._max_seen = max_seen
+        self._claims: dict[str, float] = {}
 
     async def load(self, phone: str) -> Session:
         stored = self._sessions.get(phone)
@@ -162,6 +174,14 @@ class InMemorySessionStore:
         if len(self._seen) > self._max_seen:
             self._seen.popitem(last=False)
         return False
+
+    async def claim(self, key: str, seconds: float) -> bool:
+        now = time.monotonic()
+        if self._claims.get(key, 0.0) > now:
+            return False
+        self._claims = {k: until for k, until in self._claims.items() if until > now}
+        self._claims[key] = now + seconds
+        return True
 
 
 def _session_key(phone: str) -> str:
