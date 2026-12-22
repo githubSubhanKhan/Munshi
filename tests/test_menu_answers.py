@@ -179,6 +179,19 @@ def test_menu_rows_show_price_and_status():
     assert "BBQ-MALAI | Malai Boti | - | BBQ | Rs 750 | not being served right now" in text
 
 
+def test_prompt_lists_only_the_dishes_marked_special():
+    llm = FakeLLM("Raita is Rs 80.", ["SID-RAITA"])
+    menu = [row.model_copy(update={"special": row.item_id == "BIR-CHK-F"}) for row in MENU]
+    answer(llm, "apki special dish konsi hai?", menu)
+    assert "<specials>\nBIR-CHK-F | Chicken Biryani (Full)\n</specials>" in llm.calls[0]["prompt"]
+
+
+def test_prompt_says_when_no_dish_is_marked_special():
+    llm = FakeLLM("Raita is Rs 80.", ["SID-RAITA"])
+    answer(llm, "apki special dish konsi hai?")
+    assert "<specials>\n(none marked)\n</specials>" in llm.calls[0]["prompt"]
+
+
 def test_system_prompt_names_the_restaurant_when_set():
     llm = FakeLLM("Raita is Rs 80.", ["SID-RAITA"])
     answer(llm, restaurant_name="Karachi Grill")

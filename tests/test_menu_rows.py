@@ -130,6 +130,38 @@ def test_menu_items_cannot_be_changed_in_place():
         item.stock_quantity = 0
 
 
+# The optional special column
+
+
+def test_special_column_is_optional():
+    [item] = parse_menu_rows([HEADER, row()])
+    assert item.special is False
+
+
+@pytest.mark.parametrize("value, expected", [(True, True), ("yes", True), (False, False), ("", False)])
+def test_special_is_read_when_the_column_is_there(value, expected):
+    [item] = parse_menu_rows([HEADER + ["Special"], row() + [value]])
+    assert item.special is expected
+
+
+def test_bad_special_cell_keeps_the_dish_on_the_menu(caplog):
+    with caplog.at_level(logging.WARNING, logger="app.sheets.menu_rows"):
+        [item] = parse_menu_rows([HEADER + ["special"], row() + ["maybe"]])
+    assert item.special is False
+    assert "special for BIR-H" in caplog.text
+
+
+def test_row_with_only_unticked_checkboxes_is_blank(caplog):
+    rows = [HEADER + ["special"], ["", "", "", "", "", "", False, False], row() + [True]]
+    assert [item.item_id for item in parse_menu_rows(rows)] == ["BIR-H"]
+    assert "skipped" not in caplog.text
+
+
+def test_special_column_before_the_stock_column_moves_the_stock_cell():
+    sheet = read_menu_sheet([["special"] + HEADER, [True] + row()])
+    assert sheet.stock_cells == {"BIR-H": (2, 7)}
+
+
 # Where each item's stock is kept, for taking stock when an order is placed
 
 

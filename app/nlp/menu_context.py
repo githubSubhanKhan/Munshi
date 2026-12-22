@@ -18,6 +18,11 @@ def menu_rows_text(menu: list[MenuItem]) -> str:
     return "\n".join(lines)
 
 
+def specials_text(menu: list[MenuItem]) -> str:
+    """The dishes the restaurant marked as special, one per line, or "(none marked)"."""
+    return "\n".join(f"{item.item_id} | {item.display_name}" for item in menu if item.special) or "(none marked)"
+
+
 def id_key(item_id: str) -> str:
     """An item_id normalised for matching. The model sometimes changes the case of an id or adds spaces."""
     return item_id.strip().casefold()

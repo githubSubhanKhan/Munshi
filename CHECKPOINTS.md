@@ -395,9 +395,44 @@ Verified:
 Notes:
 * Asking again for an item already in the order is read either way by the model, as one more or as nothing new. Both are now safe, since either way the whole order is read back with its total before a YES.
 
+### Step 3: deployed on the Google Cloud VM (done 2026-12-22, reported by the developer)
+
+Done:
+* The developer deployed the bot on a new Google Cloud VM, separate from the instance already running on their paid account, following "Deployment on the Google Cloud VM" below.
+* HTTPS for Meta's webhook comes from ngrok running on the VM (the first of the two options below), so no domain, Caddy or certificate was set up on the VM.
+
+Verified:
+* Reported by the developer on 2026-12-22: the bot is deployed on the VM and working on WhatsApp. This session ran on the development PC, not on the VM, so nothing was checked from Claude Code, and which of the checks listed below ("Check after deploying") were run was not recorded.
+
+Not recorded, worth checking in the next session on the VM:
+* The machine type and region. The recommendation given on 2026-12-21 was an e2-micro in us-central1, us-east1 or us-west1, with a standard persistent disk (the console may default to Balanced, which the free tier does not cover), Ubuntu 26.04 LTS to match the development Python 3.14, a 1 GB swap file, and one uvicorn worker. The free e2-micro is one per billing account, so if the developer's other instance is already an e2-micro in one of those regions, this one is billed.
+* Whether uvicorn and ngrok run as services that start at boot and restart after a crash. If either was started by hand in a terminal, the bot stops answering when that terminal closes or the VM restarts.
+* Whether ngrok uses the static domain from development. With a free address that changes on every start, the callback URL in Meta app > WhatsApp > Configuration would need updating after each restart.
+* Whether uvicorn and ngrok on the development VM are stopped, so only one copy of the bot answers.
+
+Other changes on 2026-12-22:
+* Added `PRODUCT_README.md`, a product overview (features, a sample conversation, what makes the bot different) written for announcements and social media posts. It describes the bot, not the setup, so `README.md` stays the technical guide.
+
+### Fixes from testing with friends (2026-12-22)
+
+Built:
+* "apki special dish konsi hai?" was passed to a person, because the menu sheet did not say which dishes are special. The menu tab can now have an optional `special` column (`app/sheets/menu_rows.py`, `MenuItem.special`). A sheet without it works as before, and a bad cell in it only logs a warning, so the dish stays on the menu.
+* `app/nlp/menu_answers.py`: the marked dishes are sent to the model as a separate list after the menu rows. Asked what is special or recommended, the bot names the marked dishes that are available. If there are none, it suggests available dishes without calling them special. The order extractor's prompt is unchanged.
+* `app/nlp/intent_classifier.py`: questions about special or recommended dishes are named under menu_query.
+* `scripts/show_menu.py` prints which rows are special.
+
+Verified:
+* `pytest` on the development PC (Windows): 569 of 573 tests pass (10 new), with the packages missing from the local venv installed in a temporary folder. The other 4 are Redis lock tests in `tests/test_session_store.py`. They need `lupa`, whose DLL is blocked there by Windows Application Control. One of them was run on the code before this change and fails the same way. Run `pytest` on the Linux VM to cover all 4.
+* A scratch script (not kept in the repo) asked the live model, with the live menu and specials marked in memory only: with two dishes marked it named exactly those two with their prices, with none marked it suggested available dishes, and with only a switched off dish marked it said that dish is not available and suggested others. "biryani spicy hai?" still goes to a person.
+* The real sheet had no `special` column at this point, so reading the column from the live sheet is covered by unit tests only.
+
+Decided, or still open:
+* More than 100 of one item ("1000 kheer kardo") still goes to a person. The developer confirmed on 2026-12-22 that this is wanted.
+* Several messages in a row getting the "team member will contact you" reply is not fixed. The likely cause is the Gemini free tier limit of 15 requests per minute across all customers. Not confirmed: check the log on the VM for `429`.
+* These changes are not on the Google Cloud VM until they are pushed, pulled there, and the bot is restarted.
+
 ### Still to do in this phase
 * Review error handling and logging across the webhook, intent classification, order extraction and sheet updates.
-* Deploy on the developer's own Google Cloud VM. The developer will do this with Claude Code running on that VM. See "Deployment on the Google Cloud VM" below.
 * End to end trial on the deployed app from a phone that is not the developer's own: greeting, menu question, voice note order, confirmation, stock update, restaurant notification.
 
 ### Deployment on the Google Cloud VM (decided 2026-12-21)

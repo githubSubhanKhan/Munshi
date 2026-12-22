@@ -26,7 +26,7 @@ from app.models.session import Turn
 from app.nlp.conversation import conversation_block
 from app.nlp.intent_classifier import MAX_MESSAGE_CHARS
 from app.nlp.llm import LLMError, StructuredLLM, get_llm
-from app.nlp.menu_context import MENU_ROWS_EXPLAINED, id_key, menu_rows_text
+from app.nlp.menu_context import MENU_ROWS_EXPLAINED, id_key, menu_rows_text, specials_text
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +58,13 @@ How to reply:
 - If the customer asks about a dish that is not in the rows, say it is not on the menu and
   suggest similar available items, if there are any.
 - If a dish has several variants and the customer did not say which, give the price of each.
+- The house specials list, sent after the menu rows, holds the dishes the restaurant marked as its
+  specials. If the customer asks what is special, famous, best or recommended ("apki special dish
+  konsi hai?", "what do you recommend?"), name the available dishes on that list with their
+  prices. If the list has none that are available, suggest two or three available main dishes
+  from the rows as something they could try, without calling them special, famous, best or
+  popular, since the restaurant has not said so. Go straight to the suggestion: never mention the
+  list, or that no dish is marked or listed as special.
 - Do not take or confirm orders. If the customer wants to order, ask them to send the dishes and
   quantities they want.
 - Do not end with a yes or no question about ordering, such as "would you like to add one?". A
@@ -73,7 +80,8 @@ Fields:
   "send me the menu", "what do you have?"), not one category or one dish. The full menu is then
   sent straight from the menu data, so reply can be empty.
 - answerable: false when answering needs information the rows do not have, such as ingredients,
-  taste, spice level, delivery, timings or deals. A person will answer instead.
+  taste, spice level, delivery, timings or deals. A person will answer instead. A question about
+  what is special or recommended is always answerable, as explained above.
 - customer_language: the language and script the customer wrote in. Write reply in exactly that.
 - item_ids: the item_id of every row your reply mentions, copied exactly.
 - reply: the message to send to the customer.
@@ -119,6 +127,7 @@ class MenuAnswerer:
         """Answer one customer question from the given menu rows. Never raises."""
         prompt = (
             f"Menu rows:\n<menu>\n{menu_rows_text(menu)}\n</menu>\n\n"
+            f"House specials:\n<specials>\n{specials_text(menu)}\n</specials>\n\n"
             f"{conversation_block(history)}"
             f"Customer message:\n<message>\n{question.strip()[:MAX_MESSAGE_CHARS]}\n</message>"
         )

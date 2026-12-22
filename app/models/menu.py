@@ -35,6 +35,8 @@ class MenuItem(BaseModel):
     stock_quantity: int
     # Switched off by the restaurant when it is not serving the item, whatever the stock says.
     available: bool
+    # Marked by the restaurant as one of its special dishes, for customers who ask what is special.
+    special: bool = False
 
     @property
     def display_name(self) -> str:

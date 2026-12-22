@@ -14,6 +14,9 @@ from app.sheets.errors import MenuError
 logger = logging.getLogger(__name__)
 
 COLUMNS = ("item_id", "name", "variant", "category", "price", "stock_quantity", "available")
+# Optional, so a sheet without it still works: ticked for the restaurant's special dishes.
+SPECIAL_COLUMN = "special"
+CHECKBOX_COLUMNS = {"available", SPECIAL_COLUMN}
 
 TRUE_WORDS = {"true", "yes", "y", "1"}
 # A blank available cell counts as not available, the same as an unticked checkbox.
@@ -53,6 +56,8 @@ def read_menu_sheet(rows: list[list[Any]]) -> MenuSheet:
         found = ", ".join(str(cell).strip() for cell in rows[0] if str(cell).strip()) or "none"
         raise MenuError(f"The menu tab is missing the column(s) {', '.join(missing)}. Headers found: {found}.")
     positions = {column: header.index(column) for column in COLUMNS}
+    if SPECIAL_COLUMN in header:
+        positions[SPECIAL_COLUMN] = header.index(SPECIAL_COLUMN)
     stock_column = positions["stock_quantity"] + 1
 
     items: list[MenuItem] = []
@@ -62,7 +67,7 @@ def read_menu_sheet(rows: list[list[Any]]) -> MenuSheet:
     for row_number, row in enumerate(rows[1:], start=2):
         cells = {column: row[index] if index < len(row) else "" for column, index in positions.items()}
         # An unticked checkbox alone on an otherwise empty row is not an item.
-        if all(_text(value) == "" for column, value in cells.items() if column != "available"):
+        if all(_text(value) == "" for column, value in cells.items() if column not in CHECKBOX_COLUMNS):
             continue
         try:
             item = _parse_row(cells)
@@ -93,6 +98,7 @@ def _parse_row(cells: dict[str, Any]) -> MenuItem:
         price=_amount(cells["price"], "price"),
         stock_quantity=_whole_number(cells["stock_quantity"], "stock_quantity"),
         available=_flag(cells["available"]),
+        special=_special(cells.get(SPECIAL_COLUMN, ""), item_id),
     )
 
 
@@ -129,6 +135,15 @@ def _whole_number(value: Any, column: str) -> int:
     if number != number.to_integral_value():
         raise RowError(f"{column} must be a whole number, got {value!r}")
     return int(number)
+
+
+def _special(value: Any, item_id: str) -> bool:
+    """Whether the dish is marked special. A bad cell here is not worth taking the dish off the menu for."""
+    try:
+        return _flag(value)
+    except RowError:
+        logger.warning("special for %s must be TRUE or FALSE, got %r. Treated as not special.", item_id, value)
+        return False
 
 
 def _flag(value: Any) -> bool:

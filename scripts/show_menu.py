@@ -40,7 +40,7 @@ async def main() -> int:
             if (item.category or "Uncategorised") == category:
                 print(
                     f"  {item.item_id:<13} {item.display_name:<28} Rs {item.price:>6,}"
-                    f"   stock {item.stock_quantity:>4}   {status(item)}"
+                    f"   stock {item.stock_quantity:>4}   {status(item)}{'   special' if item.special else ''}"
                 )
         print()
     return 0

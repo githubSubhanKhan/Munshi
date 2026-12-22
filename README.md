@@ -41,6 +41,7 @@ Munshi/
   requirements.txt
   pytest.ini
   README.md
+  PRODUCT_README.md         Product overview for announcements and social media posts
   CLAUDE.md
   PHASES.md
   CHECKPOINTS.md
@@ -77,6 +78,8 @@ Munshi/
    If Windows Smart App Control blocks compiled packages such as `pydantic_core` ("An Application Control policy has blocked this file"), run the project inside a Linux VM or WSL instead. The "Development environment" section of `CHECKPOINTS.md` describes the VirtualBox setup used on the main development PC.
 
    If `requests` prints a `RequestsDependencyWarning` about `charset_normalizer`, Application Control is blocking that package's compiled module too. Reinstall it as pure Python with `pip install --force-reinstall --no-deps --no-binary charset_normalizer charset_normalizer`.
+
+   To tell the bot which dishes are the restaurant's specials, add a column named `special` to the menu tab and tick (or write TRUE in) the rows to recommend. The column is optional. Without it, a customer who asks for the special dish gets a few suggestions from the available dishes.
 
    To fill an empty development sheet with a sample menu, run `python -m scripts.seed_sample_menu`. To print the menu as the app reads it, run `python -m scripts.show_menu`. To see the replies the bot would send, without WhatsApp, run `python -m scripts.ask` (add `--orders` for sample orders or `--conversation` for sample conversations, or pass your own messages in quotes, which are sent as one conversation). A confirmed order in `scripts.ask` is a dry run that prints the stock changes and the order row instead of writing them, unless `--place-orders` is added. The restaurant's alert for that order is printed too, and is only sent on WhatsApp if `--send-alerts` is added.
 

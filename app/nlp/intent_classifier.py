@@ -23,7 +23,8 @@ Spelling is often informal: "kitne ka", "kitnay ki", "kitny ki" all mean "how mu
 
 Choose exactly one intent:
 - greeting: only a greeting or opener, with no request. "Hi", "Assalam o Alaikum", "salam bhai".
-- menu_query: what dishes, categories or options the restaurant offers. "menu bhej dein",
+- menu_query: what dishes, categories or options the restaurant offers, including which dish is
+  special or recommended. "menu bhej dein", "apki special dish konsi hai?", "what do you recommend?",
   "what do you have in BBQ?", "kya kya milta hai?", "biryani mein kya options hain".
 - price_query: the price or cost of items. "biryani kitne ki hai?", "how much is a full karahi",
   "half karahi ka rate kya hai".
