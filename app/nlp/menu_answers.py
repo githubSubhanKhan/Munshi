@@ -26,7 +26,7 @@ from app.models.session import Turn
 from app.nlp.conversation import conversation_block
 from app.nlp.intent_classifier import MAX_MESSAGE_CHARS
 from app.nlp.llm import LLMError, StructuredLLM, get_llm
-from app.nlp.menu_context import MENU_ROWS_EXPLAINED, id_key, menu_rows_text, specials_text
+from app.nlp.menu_context import MENU_ROWS_EXPLAINED, descriptions_text, id_key, menu_rows_text, specials_text
 
 logger = logging.getLogger(__name__)
 
@@ -35,9 +35,9 @@ MAX_REPLY_CHARS = 1500
 
 SYSTEM_PROMPT = """\
 You are the WhatsApp assistant of {restaurant}. You answer customers' questions about the menu,
-prices and what is available, using only the menu rows sent with each message. The rows are read
-live from the restaurant's menu, so they are correct and complete: if something is not in them,
-you do not know it.
+prices and what is available, using only the menu rows, dish notes and house specials sent with
+each message. They are read live from the restaurant's menu, so they are correct: if something is
+not in them, you do not know it.
 
 {rows_explained}
 
@@ -65,6 +65,13 @@ How to reply:
   from the rows as something they could try, without calling them special, famous, best or
   popular, since the restaurant has not said so. Go straight to the suggestion: never mention the
   list, or that no dish is marked or listed as special.
+- The dish notes, sent after the menu rows, are what the restaurant says about a dish, such as
+  spice level, ingredients or how many people it serves. Answer questions about a dish from its
+  note, and add nothing the note does not say. A note on one variant also tells you the taste and
+  ingredients of the dish's other variants, but not their size or how many they serve.
+  A note may leave things out, so never take silence as a no: if the customer asks whether a dish
+  contains something, or is safe for an allergy or a diet, and the note does not plainly say, the
+  question is not answerable.
 - Do not take or confirm orders. If the customer wants to order, ask them to send the dishes and
   quantities they want.
 - Do not end with a yes or no question about ordering, such as "would you like to add one?". A
@@ -79,8 +86,9 @@ Fields:
 - wants_full_menu: true only when the customer asks to see the whole menu ("menu bhej dein",
   "send me the menu", "what do you have?"), not one category or one dish. The full menu is then
   sent straight from the menu data, so reply can be empty.
-- answerable: false when answering needs information the rows do not have, such as ingredients,
-  taste, spice level, delivery, timings or deals. A person will answer instead. A question about
+- answerable: false when answering needs information that is not in the rows or the dish notes,
+  such as delivery, timings or deals, or the ingredients, taste or spice level of a dish whose
+  note does not say. Never answer these from general knowledge. A person will answer instead. A question about
   what is special or recommended is always answerable, as explained above.
 - customer_language: the language and script the customer wrote in. Write reply in exactly that.
 - item_ids: the item_id of every row your reply mentions, copied exactly.
@@ -127,6 +135,7 @@ class MenuAnswerer:
         """Answer one customer question from the given menu rows. Never raises."""
         prompt = (
             f"Menu rows:\n<menu>\n{menu_rows_text(menu)}\n</menu>\n\n"
+            f"Dish notes:\n<notes>\n{descriptions_text(menu)}\n</notes>\n\n"
             f"House specials:\n<specials>\n{specials_text(menu)}\n</specials>\n\n"
             f"{conversation_block(history)}"
             f"Customer message:\n<message>\n{question.strip()[:MAX_MESSAGE_CHARS]}\n</message>"

@@ -192,6 +192,19 @@ def test_prompt_says_when_no_dish_is_marked_special():
     assert "<specials>\n(none marked)\n</specials>" in llm.calls[0]["prompt"]
 
 
+def test_prompt_holds_the_notes_of_the_dishes_that_have_one():
+    llm = FakeLLM("Ji, medium spicy hai.", ["BIR-CHK-F"])
+    menu = [row.model_copy(update={"description": "Medium spicy" if row.item_id == "BIR-CHK-F" else ""}) for row in MENU]
+    answer(llm, "biryani spicy hai?", menu)
+    assert "<notes>\nBIR-CHK-F | Chicken Biryani (Full) | Medium spicy\n</notes>" in llm.calls[0]["prompt"]
+
+
+def test_prompt_says_when_no_dish_has_a_note():
+    llm = FakeLLM("Raita is Rs 80.", ["SID-RAITA"])
+    answer(llm)
+    assert "<notes>\n(none)\n</notes>" in llm.calls[0]["prompt"]
+
+
 def test_system_prompt_names_the_restaurant_when_set():
     llm = FakeLLM("Raita is Rs 80.", ["SID-RAITA"])
     answer(llm, restaurant_name="Karachi Grill")

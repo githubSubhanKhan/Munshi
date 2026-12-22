@@ -81,6 +81,8 @@ Munshi/
 
    To tell the bot which dishes are the restaurant's specials, add a column named `special` to the menu tab and tick (or write TRUE in) the rows to recommend. The column is optional. Without it, a customer who asks for the special dish gets a few suggestions from the available dishes.
 
+   To let the bot answer questions about a dish itself (spice level, ingredients, how many it serves), add a column named `description` and write a short note for each dish. This column is optional too. The bot answers only from the note, and passes anything the note does not say to a person. List allergens such as nuts in the note, since the bot never assumes a dish is free of something.
+
    To fill an empty development sheet with a sample menu, run `python -m scripts.seed_sample_menu`. To print the menu as the app reads it, run `python -m scripts.show_menu`. To see the replies the bot would send, without WhatsApp, run `python -m scripts.ask` (add `--orders` for sample orders or `--conversation` for sample conversations, or pass your own messages in quotes, which are sent as one conversation). A confirmed order in `scripts.ask` is a dry run that prints the stock changes and the order row instead of writing them, unless `--place-orders` is added. The restaurant's alert for that order is printed too, and is only sent on WhatsApp if `--send-alerts` is added.
 
    Run the tests with `pytest`.

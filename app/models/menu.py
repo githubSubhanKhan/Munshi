@@ -37,6 +37,8 @@ class MenuItem(BaseModel):
     available: bool
     # Marked by the restaurant as one of its special dishes, for customers who ask what is special.
     special: bool = False
+    # The restaurant's own note about the dish: spice level, ingredients, how many it serves.
+    description: str = ""
 
     @property
     def display_name(self) -> str:

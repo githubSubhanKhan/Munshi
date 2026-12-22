@@ -23,6 +23,12 @@ def specials_text(menu: list[MenuItem]) -> str:
     return "\n".join(f"{item.item_id} | {item.display_name}" for item in menu if item.special) or "(none marked)"
 
 
+def descriptions_text(menu: list[MenuItem]) -> str:
+    """The restaurant's note about each dish that has one, one per line, or "(none)"."""
+    lines = [f"{item.item_id} | {item.display_name} | {item.description}" for item in menu if item.description]
+    return "\n".join(lines) or "(none)"
+
+
 def id_key(item_id: str) -> str:
     """An item_id normalised for matching. The model sometimes changes the case of an id or adds spaces."""
     return item_id.strip().casefold()

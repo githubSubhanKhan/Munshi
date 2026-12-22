@@ -162,6 +162,22 @@ def test_special_column_before_the_stock_column_moves_the_stock_cell():
     assert sheet.stock_cells == {"BIR-H": (2, 7)}
 
 
+# The optional description column
+
+
+def test_description_column_is_optional():
+    [item] = parse_menu_rows([HEADER, row()])
+    assert item.description == ""
+
+
+def test_description_is_read_onto_one_line():
+    [noted, blank] = parse_menu_rows(
+        [HEADER + ["Description"], row() + ["  Medium spicy,\nserved with raita "], row("BIR-F") + [""]]
+    )
+    assert noted.description == "Medium spicy, served with raita"
+    assert blank.description == ""
+
+
 # Where each item's stock is kept, for taking stock when an order is placed
 
 

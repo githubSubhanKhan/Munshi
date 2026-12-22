@@ -16,6 +16,9 @@ logger = logging.getLogger(__name__)
 COLUMNS = ("item_id", "name", "variant", "category", "price", "stock_quantity", "available")
 # Optional, so a sheet without it still works: ticked for the restaurant's special dishes.
 SPECIAL_COLUMN = "special"
+# Optional too: the restaurant's own note about the dish, for questions such as "is it spicy?".
+DESCRIPTION_COLUMN = "description"
+OPTIONAL_COLUMNS = (SPECIAL_COLUMN, DESCRIPTION_COLUMN)
 CHECKBOX_COLUMNS = {"available", SPECIAL_COLUMN}
 
 TRUE_WORDS = {"true", "yes", "y", "1"}
@@ -56,8 +59,7 @@ def read_menu_sheet(rows: list[list[Any]]) -> MenuSheet:
         found = ", ".join(str(cell).strip() for cell in rows[0] if str(cell).strip()) or "none"
         raise MenuError(f"The menu tab is missing the column(s) {', '.join(missing)}. Headers found: {found}.")
     positions = {column: header.index(column) for column in COLUMNS}
-    if SPECIAL_COLUMN in header:
-        positions[SPECIAL_COLUMN] = header.index(SPECIAL_COLUMN)
+    positions.update({column: header.index(column) for column in OPTIONAL_COLUMNS if column in header})
     stock_column = positions["stock_quantity"] + 1
 
     items: list[MenuItem] = []
@@ -99,6 +101,8 @@ def _parse_row(cells: dict[str, Any]) -> MenuItem:
         stock_quantity=_whole_number(cells["stock_quantity"], "stock_quantity"),
         available=_flag(cells["available"]),
         special=_special(cells.get(SPECIAL_COLUMN, ""), item_id),
+        # On one line, since the model gets one line per dish.
+        description=" ".join(_text(cells.get(DESCRIPTION_COLUMN, "")).split()),
     )
 
 
