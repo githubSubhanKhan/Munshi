@@ -54,7 +54,9 @@ class FakeAgent:
         crash: bool = False,
         new_order: PlaceResult | None = None,
         handoff_reason: str | None = None,
+        order_at_risk: bool = False,
     ) -> None:
+        self.order_at_risk = order_at_risk
         self.reply_text = reply_text
         self.crash = crash
         self.new_order = new_order
@@ -67,7 +69,11 @@ class FakeAgent:
             raise RuntimeError("simulated bug")
         text = self.reply_text or f"reply to {message.message_type}: {message.text}"
         return Reply(
-            text=text, new_order=self.new_order, handoff_reason=self.handoff_reason, customer_said=message.text
+            text=text,
+            new_order=self.new_order,
+            handoff_reason=self.handoff_reason,
+            order_at_risk=self.order_at_risk,
+            customer_said=message.text,
         )
 
 
@@ -340,6 +346,14 @@ def test_restaurant_is_told_about_the_same_customer_once_in_ten_minutes(client, 
     post_signed(client, messages_payload(text_message("qwerty", message_id="wamid.H2")))
     post_signed(client, messages_payload(text_message("zxcv", message_id="wamid.H3", sender="923339998888")))
     assert [(phone, said) for phone, _, said, *_ in notifier.handoffs] == [(SENDER, "asdf"), ("923339998888", "zxcv")]
+
+
+def test_confirmed_order_that_failed_is_told_even_right_after_another_alert(client, notifier):
+    app.dependency_overrides[get_intent_router] = lambda: FakeAgent(handoff_reason="Classifier was not sure")
+    post_signed(client, messages_payload(text_message("asdf", message_id="wamid.R1")))
+    app.dependency_overrides[get_intent_router] = lambda: FakeAgent(handoff_reason="Confirmed order NOT placed", order_at_risk=True)
+    post_signed(client, messages_payload(text_message("yes", message_id="wamid.R2")))
+    assert [reason for *_, reason, _ in notifier.handoffs] == ["Classifier was not sure", "Confirmed order NOT placed"]
 
 
 def test_skipped_handoff_alert_is_logged(client, caplog):

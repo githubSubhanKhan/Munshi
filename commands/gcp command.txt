@@ -1,0 +1,1 @@
+cd ~/Munshi && git pull --ff-only && ~/venvs/munshi/bin/pip install -q -r requirements.txt && sudo systemctl restart munshi && sleep 3 && systemctl status munshi --no-pager

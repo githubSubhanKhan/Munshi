@@ -163,14 +163,18 @@ async def send_reply(
 async def tell_restaurant_of_handoff(
     notifier: RestaurantNotifier, sessions: SessionStore, message: IncomingMessage, reply: Reply
 ) -> None:
-    """Tell the restaurant that this customer needs a person, unless it was told in the last few minutes."""
+    """Tell the restaurant that this customer needs a person, unless it was told in the last few minutes.
+
+    A confirmed order that did not go through is always told, since an earlier alert about the same
+    customer says nothing about that order.
+    """
     try:
         first = await sessions.claim(f"handoff:{message.sender}", HANDOFF_ALERT_EVERY_SECONDS)
     except SessionError as exc:
         # Better the restaurant hears twice than not at all.
         logger.warning("Could not check for a recent handoff alert about %s, sending it anyway: %s", message.sender, exc)
         first = True
-    if not first:
+    if not first and not reply.order_at_risk:
         logger.info(
             "Handoff for %s not sent to the restaurant: it was told about this customer in the last %d minutes",
             message.sender,

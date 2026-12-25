@@ -434,8 +434,24 @@ Decided, or still open:
 * Several messages in a row getting the "team member will contact you" reply is not fixed. The likely cause is the Gemini free tier limit of 15 requests per minute across all customers. Not confirmed: check the log on the VM for `429`.
 * These changes are not on the Google Cloud VM until they are pushed, pulled there, and the bot is restarted.
 
+### Step 4: error handling and logging review (code done 2026-12-25)
+
+Read through: the webhook, router, intent classifier, order extractor, voice notes, session store, sheet updates and alerts. The developer decided the same day to finish this restaurant version before opening the bot to other kinds of business.
+
+Fixed:
+* A confirmed order that failed to place could go unreported: if the restaurant had been told about that customer in the last 10 minutes, the alert was skipped. `Reply.order_at_risk` now marks these, and `app/webhook/routes.py` always sends them.
+* The alert for a failed order now starts with the items and total. Before, it could lack the items, or have them cut off by the 200 character limit.
+* An unexpected crash while placing an order now tells the restaurant which order it was and to check the orders tab and the stock. The cart is emptied, so a later YES cannot place it twice.
+* If WhatsApp refuses an alert template, the alert is tried again as plain text, which arrives only within the 24 hour window.
+* A WhatsApp message that failed because no connection could be made is tried once more after 1 second. Other failures are not retried, since the message may already have been sent.
+
+Verified:
+* `pytest` passes, 583 tests on the development PC (6 new), with the missing packages installed in a temporary folder. Not yet checked live, and not on the Google Cloud VM until pushed, pulled there, and the bot restarted.
+
+Found, not changed:
+* When Gemini fails or its rate limit is reached, the customer is told "Sorry, I did not quite get that" and is passed to a person. Each typed message takes up to 2 Gemini calls (3 for a voice note), so 15 requests per minute is about 7 messages per minute across all customers. Check the VM log for `429` before deciding on a fix.
+
 ### Still to do in this phase
-* Review error handling and logging across the webhook, intent classification, order extraction and sheet updates.
 * End to end trial on the deployed app from a phone that is not the developer's own: greeting, menu question, voice note order, confirmation, stock update, restaurant notification.
 
 ### Deployment on the Google Cloud VM (decided 2026-12-21)

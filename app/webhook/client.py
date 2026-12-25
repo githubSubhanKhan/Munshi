@@ -1,5 +1,7 @@
 """Outgoing calls to the WhatsApp Cloud API (Meta's Graph API)."""
 
+import asyncio
+import logging
 from collections.abc import Sequence
 from typing import Any
 
@@ -9,8 +11,12 @@ from app.config import Settings
 from app.models.media import MediaDownloadError, MediaFile, MediaTooLargeError
 from app.models.sending import MessageSendError
 
+logger = logging.getLogger(__name__)
+
 GRAPH_API_BASE_URL = "https://graph.facebook.com"
 REQUEST_TIMEOUT_SECONDS = 10.0
+# How long to wait before the one retry of a message that did not reach WhatsApp.
+SEND_RETRY_SECONDS = 1.0
 # Covers the two requests of a media download: where the file is, then the file itself.
 MEDIA_TIMEOUT_SECONDS = 30.0
 # WhatsApp accepts up to 4096 characters in one text. The margin covers characters it may count
@@ -92,7 +98,14 @@ class WhatsAppClient:
         payload = {"messaging_product": "whatsapp", "recipient_type": "individual", "to": to, **message}
         try:
             async with httpx.AsyncClient(transport=self._transport, timeout=REQUEST_TIMEOUT_SECONDS) as http:
-                response = await http.post(self._messages_url, json=payload, headers=self._headers())
+                try:
+                    response = await http.post(self._messages_url, json=payload, headers=self._headers())
+                except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                    # No connection was made, so the message cannot have been sent and trying again
+                    # cannot send it twice. After any later failure it might have been, so those are not retried.
+                    logger.warning("Could not connect to the WhatsApp API, retrying once: %r", exc)
+                    await asyncio.sleep(SEND_RETRY_SECONDS)
+                    response = await http.post(self._messages_url, json=payload, headers=self._headers())
         except httpx.HTTPError as exc:
             raise WhatsAppSendError(f"Could not reach the WhatsApp API: {exc!r}") from exc
 

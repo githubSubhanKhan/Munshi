@@ -9,6 +9,11 @@ from app.models.sending import MessageSendError
 from app.webhook.client import MAX_TEXT_CHARS, WhatsAppClient, WhatsAppSendError, split_text
 
 
+@pytest.fixture(autouse=True)
+def no_wait_before_a_retry(monkeypatch):
+    monkeypatch.setattr("app.webhook.client.SEND_RETRY_SECONDS", 0)
+
+
 def make_client(handler, token: str = "test-token", phone_number_id: str = "123456") -> WhatsAppClient:
     return WhatsAppClient(token, phone_number_id, "v27.0", transport=httpx.MockTransport(handler))
 
@@ -63,6 +68,28 @@ def test_network_failure_raises_send_error():
 
     with pytest.raises(WhatsAppSendError, match="Could not reach"):
         asyncio.run(make_client(handler).send_text("923001234567", "Hello"))
+
+
+@pytest.mark.parametrize(
+    "failure, calls", [(httpx.ConnectError("refused"), 2), (httpx.ConnectTimeout("slow"), 2), (httpx.ReadTimeout("slow"), 1)]
+)
+def test_only_a_message_that_never_left_is_sent_again(failure, calls):
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        if len(seen) == 1:
+            raise failure
+        return httpx.Response(200, json={"messages": [{"id": "wamid.OUT2"}]})
+
+    send = make_client(handler).send_text("923001234567", "Hello")
+    if calls == 2:
+        assert asyncio.run(send) == "wamid.OUT2"
+    else:
+        # WhatsApp may have the message already, so sending it again could deliver it twice.
+        with pytest.raises(WhatsAppSendError, match="Could not reach"):
+            asyncio.run(send)
+    assert len(seen) == calls
 
 
 def test_unexpected_success_body_raises_send_error():

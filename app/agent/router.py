@@ -276,10 +276,25 @@ class IntentRouter:
             logger.error("Order from %s not placed, the session store failed: %s", session.phone, exc)
             return Reply(
                 text=ORDER_NOT_PLACED_REPLY,
+                # The order comes first in each of these reasons, since the alert cuts a long reason short.
                 handoff_reason=(
-                    f"Customer confirmed an order, but it was not placed and no stock was taken, since the session "
-                    f"store failed ({exc}): {quote_one_line(quote)}"
+                    f"Confirmed order NOT placed: {quote_one_line(quote)}. No stock was taken. The session store failed: {exc}"
                 ),
+                order_at_risk=True,
+            )
+        except Exception as exc:
+            # A bug or an answer from the sheet nobody expected. The order may or may not be recorded by
+            # now, so the cart is emptied: a later YES must not place it a second time.
+            logger.exception("Placing the order from %s crashed: %s", session.phone, quote_one_line(quote))
+            session.cart = []
+            session.stage = Stage.IDLE
+            return Reply(
+                text=ORDER_PASSED_TO_TEAM_REPLY,
+                handoff_reason=(
+                    f"Confirmed order may NOT be placed: {quote_one_line(quote)}. Check the orders tab and the stock. "
+                    f"The bot hit an error: {exc!r}"
+                ),
+                order_at_risk=True,
             )
 
         if result.outcome is PlaceOutcome.MENU_CHANGED:
@@ -289,7 +304,8 @@ class IntentRouter:
             logger.error("Order from %s not placed: %s", session.phone, result.problem)
             return Reply(
                 text=ORDER_NOT_PLACED_REPLY,
-                handoff_reason=f"Customer confirmed an order, but it was not placed: {result.problem}",
+                handoff_reason=f"Confirmed order NOT placed: {quote_one_line(quote)}. {result.problem}",
+                order_at_risk=True,
             )
         # Placed, or recorded for a person to check: either way the order is with the restaurant now.
         session.cart = []

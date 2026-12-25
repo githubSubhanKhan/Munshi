@@ -670,12 +670,33 @@ def test_order_that_could_not_be_placed_goes_to_a_person_and_keeps_the_cart(capl
         _, yes, again = chat(router, "2 full chicken biryani", "yes", "yes")
     assert yes.text == router_module.ORDER_NOT_PLACED_REPLY
     assert "nothing was written" in yes.handoff_reason
+    assert yes.handoff_reason.startswith("Confirmed order NOT placed: 2 x BIR-CHK-F, total Rs 1,700.")
+    assert yes.order_at_risk
     assert "nothing was written" in caplog.text
     assert yes.new_order is None
     # A second YES is not taken as placing it: the order is read back first.
     assert again.text.startswith(router_module.CHECK_BEFORE_CONFIRMING)
     assert len(orders.calls) == 1
     assert stored(sessions).cart == [CartLine(item_id="BIR-CHK-F", quantity=2)]
+
+
+class CrashingOrderBook(FakeOrderBook):
+    async def place(self, quote, customer_phone, customer_name=None):
+        await super().place(quote, customer_phone, customer_name)
+        raise KeyError("updates")
+
+
+def test_crash_while_placing_tells_the_restaurant_the_order_and_never_places_it_twice(caplog):
+    sessions, orders = InMemorySessionStore(ttl_seconds=60), CrashingOrderBook()
+    router = ordered_then(Intent.ORDER_CONFIRMATION, Intent.ORDER_CONFIRMATION, sessions=sessions, orders=orders)
+    _, yes, again = chat(router, "2 full chicken biryani", "yes", "yes")
+    assert yes.text == router_module.ORDER_PASSED_TO_TEAM_REPLY
+    assert yes.order_at_risk
+    assert "2 x BIR-CHK-F, total Rs 1,700" in yes.handoff_reason
+    assert "crashed" in caplog.text
+    assert again.text == router_module.NO_ORDER_REPLY
+    assert len(orders.calls) == 1
+    assert stored(sessions).cart == []
 
 
 def test_order_left_for_a_person_to_check_clears_the_cart():
@@ -705,7 +726,8 @@ def test_stock_lock_unavailable_places_nothing_and_keeps_the_cart():
     _, yes = chat(ordered_then(Intent.ORDER_CONFIRMATION, sessions=sessions, orders=orders), "2 full chicken biryani", "yes")
     assert yes.text == router_module.ORDER_NOT_PLACED_REPLY
     assert yes.new_order is None
-    assert "no stock was taken" in yes.handoff_reason
+    assert "No stock was taken" in yes.handoff_reason
+    assert yes.order_at_risk
     assert "2 x BIR-CHK-F, total Rs 1,700" in yes.handoff_reason
     assert orders.calls == []
     assert stored(sessions).cart == [CartLine(item_id="BIR-CHK-F", quantity=2)]

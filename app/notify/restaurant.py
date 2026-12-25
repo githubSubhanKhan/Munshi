@@ -118,12 +118,23 @@ class RestaurantNotifier:
         )
 
     async def _send(self, number: str, what: str, template: str, values: list[str], text: str) -> None:
-        """Send one alert as the template if there is one, else as plain text. Logs the outcome."""
-        try:
-            if template:
+        """Send one alert as the template if there is one, else as plain text. Logs the outcome.
+
+        If the template cannot be sent (paused by Meta, or its name or language is wrong), plain text is
+        tried, which still arrives if that phone messaged the bot in the last 24 hours.
+        """
+        if template:
+            try:
                 message_id = await self._sender.send_template(number, template, self._template_language, values)
+            except MessageSendError as exc:
+                logger.error(
+                    "%s could not be sent to the restaurant number %s as a template, trying plain text: %s", what, number, exc
+                )
             else:
-                message_id = await self._sender.send_text(number, text)
+                logger.info("%s sent to the restaurant number %s (message id %s)", what, number, message_id)
+                return
+        try:
+            message_id = await self._sender.send_text(number, text)
         except MessageSendError as exc:
             logger.error("%s could not be sent to the restaurant number %s: %s", what, number, exc)
             return

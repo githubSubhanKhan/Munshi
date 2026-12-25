@@ -31,7 +31,8 @@ OWNER = "923004445555"
 class FakeSender:
     """Records every message, and fails for the numbers it is told to."""
 
-    def __init__(self, failing: tuple[str, ...] = ()) -> None:
+    def __init__(self, failing: tuple[str, ...] = (), templates_fail: bool = False) -> None:
+        self.templates_fail = templates_fail
         self.texts: list[tuple[str, str]] = []
         self.templates: list[tuple[str, str, str, list[str]]] = []
         self.failing = failing
@@ -43,7 +44,7 @@ class FakeSender:
         return f"wamid.TEXT{len(self.texts)}"
 
     async def send_template(self, to, name, language, parameters=()):
-        if to in self.failing:
+        if to in self.failing or self.templates_fail:
             raise MessageSendError("WhatsApp API returned 404: Template name does not exist in the translation")
         self.templates.append((to, name, language, list(parameters)))
         return f"wamid.TPL{len(self.templates)}"
@@ -182,6 +183,14 @@ def test_number_that_fails_is_logged_and_the_others_are_still_told(caplog):
     assert [to for to, *_ in sender.templates] == [OWNER]
     assert f"Order 261220-K4QX could not be sent to the restaurant number {KITCHEN}" in caplog.text
     assert "Template name does not exist" in caplog.text
+
+
+def test_order_alert_goes_as_text_when_its_template_is_refused(caplog):
+    sender = FakeSender(templates_fail=True)
+    with caplog.at_level(logging.ERROR, logger="app.notify.restaurant"):
+        notify(RestaurantNotifier(sender, [KITCHEN], "new_order_alert"), result())
+    assert sender.texts == [(KITCHEN, alert_text(placed(), STATUS_CONFIRMED))]
+    assert "as a template, trying plain text" in caplog.text
 
 
 def test_no_alert_numbers_sends_nothing_and_says_so(caplog):
